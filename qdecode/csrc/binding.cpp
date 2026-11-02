@@ -1,0 +1,58 @@
+#include <ATen/core/Tensor.h>
+#include <ATen/ops/empty.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <torch/library.h>
+
+#include <cstdint>
+
+void launch_qdecode_gemv(
+    const void* x, const int32_t* packed, const void* scales, const uint8_t* zeros,
+    void* output, int64_t m, int64_t n, int64_t k, int64_t group_size,
+    cudaStream_t stream);
+
+namespace {
+at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
+                     const at::Tensor& scales, const at::Tensor& zeros,
+                     int64_t group_size) {
+  TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
+  for (auto* tensor : {&x, &packed, &scales, &zeros}) {
+    TORCH_CHECK(tensor->device() == x.device(), "all inputs must share a CUDA device");
+    TORCH_CHECK(tensor->dim() == 2 && tensor->is_contiguous(),
+                "all inputs must be contiguous matrices");
+  }
+  TORCH_CHECK(x.scalar_type() == at::kHalf && scales.scalar_type() == at::kHalf,
+              "x and scales must be float16");
+  TORCH_CHECK(packed.scalar_type() == at::kInt && zeros.scalar_type() == at::kByte,
+              "packed must be int32 and zeros must be uint8");
+  const int64_t m = x.size(0), k = x.size(1), n = packed.size(0);
+  TORCH_CHECK(group_size > 0 && k > 0, "group_size and K must be positive");
+  // 先减一再除，避免传入极大的 group_size 时加法溢出。
+  TORCH_CHECK(packed.size(1) == (k - 1) / 8 + 1,
+              "packed must have shape [N, ceil(K/8)]");
+  TORCH_CHECK(scales.size(0) == n && scales.size(1) == (k - 1) / group_size + 1 &&
+                  zeros.sizes() == scales.sizes(),
+              "scales and zeros must have shape [N, ceil(K/group_size)]");
+
+  // TP 每个 rank 可以绑定不同设备，不能假设进程的默认设备就是 x 所在设备。
+  const c10::cuda::CUDAGuard guard(x.device());
+  auto output = at::empty({m, n}, x.options());
+  if (output.numel() == 0) return output;
+  const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
+  launch_qdecode_gemv(
+      x.data_ptr<at::Half>(), packed.data_ptr<int32_t>(), scales.data_ptr<at::Half>(),
+      zeros.data_ptr<uint8_t>(), output.data_ptr<at::Half>(), m, n, k, group_size,
+      stream.stream());
+  // 仅检查提交错误，不在每个算子末尾同步整张卡。
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+}
+}  // namespace
+
+TORCH_LIBRARY(qdecode_native, m) {
+  m.def("gemv(Tensor x, Tensor packed, Tensor scales, Tensor zeros, int group_size) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(qdecode_native, CUDA, m) {
+  m.impl("gemv", TORCH_FN(gemv_cuda));
+}
