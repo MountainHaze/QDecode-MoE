@@ -150,7 +150,7 @@ class W4Linear(_QuantLinear):
         _check_group(group_size)
         n, k = packed.shape[0], in_features
         if input_scale is None:
-            input_scale = scales.new_ones(k)
+            input_scale = scales.new_ones((k,))
         super().__init__(n, k, input_scale, bias)
         if packed.dtype != torch.int32 or zeros.dtype != torch.uint8:
             raise TypeError("W4 权重应为 int32，零点应为 uint8")
@@ -180,7 +180,7 @@ class W4Linear(_QuantLinear):
 
     def dequantize(self) -> Tensor:
         """仅用于对照。返回缩放空间内的完整权重，输入应先除以 input_scale。"""
-        dense = self.scales.new_empty(self.out_features, self.in_features)
+        dense = self.scales.new_empty((self.out_features, self.in_features))
         for rows in _blocks(self.out_features, self.in_features):
             dense[rows] = self._restore_rows(rows)
         return dense
@@ -208,7 +208,7 @@ def _w4_linear(
 ) -> W4Linear:
     _check_group(group_size)
     n, k = weight.shape
-    input_scale = weight.new_ones(k) if x is None else _select_scale(weight, x, group_size)
+    input_scale = weight.new_ones((k,)) if x is None else _select_scale(weight, x, group_size)
     packed = weight.new_empty((n, (k + 7) // 8), dtype=torch.int32)
     scales = weight.new_empty((n, (k + group_size - 1) // group_size))
     zeros = torch.empty_like(scales, dtype=torch.uint8)
@@ -218,6 +218,81 @@ def _w4_linear(
         packed, scales, zeros, in_features=k, group_size=group_size,
         input_scale=input_scale, bias=bias, use_cuda_kernel=use_cuda_kernel,
     )
+
+
+def _eight_dtype(mode: str) -> torch.dtype:
+    if mode == "w8a8":
+        return torch.int8
+    if mode == "fp8" and hasattr(torch, "float8_e4m3fn"):
+        return torch.float8_e4m3fn
+    raise ValueError(f"当前 PyTorch 不支持量化模式 {mode!r}")
+
+
+def _encode_rows(
+    values: Tensor, code_dtype: torch.dtype, scale_dtype: torch.dtype
+) -> tuple[Tensor, Tensor]:
+    """沿最后一维量化。权重每个输出通道一个步长，激活每个 token 一个步长。"""
+    limit = 127 if code_dtype == torch.int8 else torch.finfo(code_dtype).max
+    scales = _store_scale(values.abs().amax(dim=1) / limit, scale_dtype)
+    codes = (values / scales.float()[:, None]).clamp_(-limit, limit)
+    if code_dtype == torch.int8:
+        codes.round_()
+    # E4M3 由 PyTorch 转换时舍入，提前截断可避免溢出成为 NaN。
+    return codes.to(code_dtype), scales
+
+
+class _EightBitLinear(_QuantLinear):
+    """以 INT8 或 E4M3 存储和量化，参考路径在 FP32 中计算点积。"""
+
+    def __init__(
+        self, qweight: Tensor, scales: Tensor, input_scale: Tensor, bias: Tensor | None
+    ):
+        n, k = qweight.shape
+        super().__init__(n, k, input_scale, bias)
+        if scales.shape != (n,) or scales.dtype != input_scale.dtype:
+            raise ValueError("8 位权重需要每个输出通道一个同类型步长")
+        if scales.device != input_scale.device or qweight.device != scales.device:
+            raise ValueError("8 位权重与缩放向量必须位于同一设备")
+        self.register_buffer("qweight", qweight.detach().contiguous())
+        self.register_buffer("scales", scales.detach().contiguous())
+
+    def dequantize(self) -> Tensor:
+        return self.qweight.to(self.scales.dtype) * self.scales[:, None]
+
+    def forward(self, x: Tensor) -> Tensor:
+        flat = self._prepare(x)
+        qx, sx = _encode_rows(flat.float(), self.qweight.dtype, torch.float32)
+        out = flat.new_empty((len(flat), self.out_features))
+        # 避免外部 autocast 将整数量级的累加转为 FP16，导致中间值溢出。
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            activations = qx.float()
+            for rows in _blocks(self.out_features, self.in_features):
+                dot = F.linear(activations, self.qweight[rows].float())
+                out[:, rows] = dot.mul_(sx[:, None]).mul_(self.scales[rows].float())
+        return self._finish(x, out)
+
+
+def _eight_linear(
+    weight: Tensor, bias: Tensor | None, x: Tensor | None, mode: str
+) -> _EightBitLinear:
+    code_dtype = _eight_dtype(mode)
+    n, k = weight.shape
+    input_scale = weight.new_ones((k,))
+    if x is not None and mode == "w8a8":
+        # SmoothQuant 取 alpha=0.5；无信号的通道保持原尺度。
+        a = x.abs().amax(dim=0)
+        w = torch.zeros_like(a)
+        for rows in _blocks(n, k):
+            w = torch.maximum(w, weight[rows].float().abs().amax(dim=0))
+        smooth = (a / w.clamp_min(1e-8)).sqrt().clamp_(1 / 64, 64)
+        input_scale = torch.where((w > 0) & (a > 0), smooth, 1.0).to(weight.dtype)
+
+    qweight = weight.new_empty((n, k), dtype=code_dtype)
+    scales = weight.new_empty((n,))
+    for rows in _blocks(n, k):
+        scaled = weight[rows].float() * input_scale.float()
+        qweight[rows], scales[rows] = _encode_rows(scaled, code_dtype, weight.dtype)
+    return _EightBitLinear(qweight, scales, input_scale, bias)
 
 
 @torch.no_grad()
@@ -232,9 +307,11 @@ def quantize_linear(
     weight = linear.weight
     if weight.dtype not in (torch.float16, torch.bfloat16, torch.float32) or not weight.numel():
         raise ValueError("需要非空的 FP16、BF16 或 FP32 线性层")
-    x = None if calibration is None else _samples(calibration, weight)
+    x = None if calibration is None or mode == "fp8" else _samples(calibration, weight)
     if mode == "w4a16":
         return _w4_linear(weight, linear.bias, x, group_size, use_cuda_kernel)
+    if mode in ("w8a8", "fp8"):
+        return _eight_linear(weight, linear.bias, x, mode)
     raise ValueError(f"未知量化模式 {mode!r}")
 
 
@@ -253,5 +330,9 @@ def linear_from_state_dict(
             in_features=state["input_scale"].numel(), group_size=group_size,
             use_cuda_kernel=use_cuda_kernel, **args,
         )
+    if mode in ("w8a8", "fp8"):
+        if state["qweight"].dtype != _eight_dtype(mode):
+            raise TypeError("qweight 存储类型与量化模式不一致")
+        return _EightBitLinear(state["qweight"], state["scales"], **args)
     raise ValueError(f"未知量化模式 {mode!r}")
 
