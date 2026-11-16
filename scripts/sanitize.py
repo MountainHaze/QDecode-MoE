@@ -80,7 +80,14 @@ def run_numeric(report: Path) -> None:
         "max_abs": max(row["max_abs"] for row in rows),
     }
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(f"{report}: {len(rows)} cases, max_abs={result['max_abs']}")
+    print(f"{len(rows)} cases, max_abs={result['max_abs']}")
+
+
+def save_status(out: Path, status: dict[str, int | None]) -> None:
+    """原子替换清单，报告读取方不会读到只写了一半的 JSON 文件。"""
+    pending = out / ".run_status.pending"
+    pending.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
+    pending.replace(out / "run_status.json")
 
 
 def main() -> None:
@@ -89,31 +96,50 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("reports/cuda"))
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not torch.cuda.is_available():
-        parser.error("当前进程没有可用的 CUDA 设备")
     if args.worker:
         run_numeric(args.worker)
         return
     tools = TOOLS if args.tool == "all" else (args.tool,)
+    args.out.mkdir(parents=True, exist_ok=True)
+    status: dict[str, int | None] = {name: None for name in tools}
+    save_status(args.out, status)
+    for name in tools:
+        (args.out / f"{name}.json").unlink(missing_ok=True)
+        (args.out / f".{name}.pending").unlink(missing_ok=True)
+    if not torch.cuda.is_available():
+        parser.error("当前进程没有可用的 CUDA 设备")
     sanitizer = shutil.which("compute-sanitizer.exe" if os.name == "nt" else "compute-sanitizer")
     if args.tool != "numeric" and not sanitizer:
         parser.error("未找到 compute-sanitizer，请检查 CUDA Toolkit 和 PATH")
-    args.out.mkdir(parents=True, exist_ok=True)
     load_extension()  # 在插桩前预热构建缓存。
     failures = []
     for name in tools:
         report = args.out / f"{name}.json"
-        report.unlink(missing_ok=True)
-        cmd = [sys.executable, "-m", "scripts.sanitize", "--worker", str(report)]
+        # 子进程可能先写出对照结果，等到 CUDA 上下文销毁时工具才报告错误。
+        # 只有最外层进程成功退出后，数值结果才可对报告读取方可见。
+        pending = args.out / f".{name}.pending"
+        cmd = [sys.executable, "-m", "scripts.sanitize", "--worker", str(pending)]
         if name != "numeric":
             # 不依赖模板内核的修饰名做过滤，避免工具漏掉全部目标内核后报告成功。
             cmd = [sanitizer, "--tool", name, "--error-exitcode", "86", *cmd]
         log = args.out / f"{name}.log"
         with log.open("w", encoding="utf-8") as file:
-            process = subprocess.run(cmd, stdout=file, stderr=subprocess.STDOUT, check=False)
-        print(f"{name}: status={process.returncode}, log={log}", flush=True)
-        if process.returncode or not report.is_file():
+            try:
+                rc = subprocess.run(cmd, stdout=file, stderr=subprocess.STDOUT, check=False).returncode
+            except OSError as exc:
+                print(exc, file=file)
+                rc = 127
+            if rc == 0 and not pending.is_file():
+                print("Missing numeric report", file=file)
+                rc = 87
+        if rc == 0:
+            pending.replace(report)
+        else:
+            pending.unlink(missing_ok=True)
             failures.append(name)
+        status[name] = rc
+        save_status(args.out, status)
+        print(f"{name}: status={rc}, log={log}", flush=True)
     if failures:
         raise SystemExit("请检查失败项的日志：" + ", ".join(failures))
 

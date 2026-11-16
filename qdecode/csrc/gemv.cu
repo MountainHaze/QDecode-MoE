@@ -27,7 +27,7 @@ __global__ void qdecode_w4_gemv(
     const int64_t group_base = col * groups;
     float sum = 0.0f;
     // 例：K=896 时只有 112 个字。第 4 次迭代中 lane 16..31 不可读取第 8 组。
-    // 不在循环外预取 scale/zero，无有效字的 lane 仍以 0 参加后面的 warp 归约。
+    // 不在循环外预取 scale/zero，本轮无有效字的 lane 仍携带已有累加值参加归约。
     for (int64_t word = lane; word < words; word += kWarp) {
       const int64_t begin = word * 8;
       const uint32_t bits = static_cast<uint32_t>(packed[col * words + word]);

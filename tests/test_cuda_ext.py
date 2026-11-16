@@ -1,9 +1,15 @@
 """需要 CUDA 的独立扩展测试，数值对照不经过量化模块的反量化函数。"""
 
+import json
+from pathlib import Path
+import subprocess
+import sys
+
 import pytest
 import torch
 
 from qdecode.cuda_ext import gemv
+from scripts import sanitize
 from scripts.sanitize import CASES, compare, make_case
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU 和 CUDA 工具链")
@@ -13,6 +19,28 @@ def test_reject_cpu_before_compilation():
     args, _ = make_case(0, "cpu")
     with pytest.raises(ValueError, match="CUDA"):
         gemv(*args)
+
+
+def test_sanitizer_late_error_discards_report(tmp_path, monkeypatch):
+    """仅模拟外层程序退出协议，验证迟到的错误不会留下成功结果。"""
+    (tmp_path / "memcheck.json").write_text("stale", encoding="utf-8")
+    (tmp_path / "run_status.json").write_text('{"racecheck": 0}', encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["sanitize", "--tool", "memcheck", "--out", str(tmp_path)])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sanitize.shutil, "which", lambda _: "test-sanitizer")
+    monkeypatch.setattr(sanitize, "load_extension", lambda: None)
+
+    def fail_on_exit(cmd, **kwargs):
+        Path(cmd[-1]).write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 86)
+
+    monkeypatch.setattr(sanitize.subprocess, "run", fail_on_exit)
+    with pytest.raises(SystemExit):
+        sanitize.main()
+    assert not (tmp_path / "memcheck.json").exists()
+    assert not (tmp_path / ".memcheck.pending").exists()
+    status = json.loads((tmp_path / "run_status.json").read_text(encoding="utf-8"))
+    assert status == {"memcheck": 86}
 
 
 @cuda
