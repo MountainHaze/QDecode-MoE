@@ -1,0 +1,22 @@
+{
+  "device_keyword": "H200",
+  "capability": [9, 0],
+  "arch": "9.0",
+  "tp": 2,
+  "cuda": "13.0",
+  "model_shape": {
+    "hidden_size": 5120,
+    "intermediate_size": 27648,
+    "num_attention_heads": 40,
+    "num_key_value_heads": 8,
+    "num_hidden_layers": 64
+  },
+  "samples": 128,
+  "length": 512,
+  "rows": 256,
+  "group_size": 128,
+  "prefill_chunk": 512,
+  "output_tokens": 64,
+  "repeats": 3,
+  "warmup": 1
+}

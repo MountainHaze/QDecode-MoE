@@ -1,0 +1,16 @@
+{
+  "device_keyword": "RTX 5060",
+  "capability": [12, 0],
+  "arch": "12.0",
+  "tp": 1,
+  "cuda": null,
+  "model_shape": {},
+  "samples": 8,
+  "length": 128,
+  "rows": 128,
+  "group_size": 128,
+  "prefill_chunk": 128,
+  "output_tokens": 64,
+  "repeats": 3,
+  "warmup": 1
+}
