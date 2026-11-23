@@ -18,6 +18,10 @@ class KVCache:
 
     def append(self, layer, k, v):
         # 一次分配，后续仅写入新 token，避免逐步 cat 导致累积拷贝。
+        if not 0 <= self.position <= self.capacity:
+            raise ValueError("无效的缓存起点")
+        if k.ndim != 4 or k.shape != v.shape or k.device != v.device or k.dtype != v.dtype:
+            raise ValueError("K 和 V 必须是形状、设备和类型均相同的四维张量")
         end = self.position + k.shape[2]
         if end > self.capacity:
             raise ValueError("KV 缓存空间不足")
@@ -27,7 +31,7 @@ class KVCache:
             shape = (*k.shape[:2], self.capacity, k.shape[-1])
             self.data[layer] = (k.new_empty(shape), v.new_empty(shape))
         kc, vc = self.data[layer]
-        if kc.shape[:2] != k.shape[:2] or kc.device != k.device or kc.dtype != k.dtype:
+        if kc.shape != (*k.shape[:2], self.capacity, k.shape[-1]) or kc.device != k.device or kc.dtype != k.dtype:
             raise ValueError("一次请求不能切换批量、设备或数据类型")
         kc[:, :, self.position:end].copy_(k)
         vc[:, :, self.position:end].copy_(v)

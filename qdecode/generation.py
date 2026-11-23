@@ -21,7 +21,7 @@ def _digest(ids):
     return hashlib.sha256(ids.detach().cpu().long().contiguous().numpy().tobytes()).hexdigest()
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def generate(model, ids, count, *, eos_ids=(), prefill_chunk=512):
     if ids.ndim != 2 or ids.size(0) != 1 or not ids.size(1):
         raise ValueError("贪心生成要求单条非空提示")
@@ -46,7 +46,7 @@ def generate(model, ids, count, *, eos_ids=(), prefill_chunk=512):
     return torch.cat(generated, dim=1)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def benchmark(model, source, ids, *, count=64, repeats=3, warmup=1, prefill_chunk=512,
               native=False):
     if warmup < 1 or repeats < 1:

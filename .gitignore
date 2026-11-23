@@ -22,3 +22,7 @@ models/
 .vscode/
 .idea/
 logs/
+reports/cuda/
+reports/tp_check.json
+*.log
+*.pending

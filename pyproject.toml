@@ -23,6 +23,7 @@ qdecode = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.h", "csrc/*.cuh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra"
 
 [tool.ruff]

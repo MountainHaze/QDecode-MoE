@@ -76,7 +76,7 @@ def _write_shard(directory, filename, tensors, mapping):
 
 @torch.inference_mode()
 def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="cuda",
-                 batch_size=1, rows=512, backend="auto"):
+                 batch_size=1, rows=256, backend="auto"):
     source = Weights(source_dir)
     if source.mode != "float":
         raise ValueError("量化必须从浮点模型开始")
@@ -90,6 +90,7 @@ def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         raise ValueError("导出使用单个进程，导出完成后可用 torchrun 加载同一份权重")
     device = torch.device(device)
+    rows = min(rows, 256)
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     target = Path(out).resolve()
     if target.exists():
@@ -139,7 +140,8 @@ def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="
             "version": VERSION, "mode": mode, "group_size": group_size,
             "dtype": str(dtype).split(".")[-1], "weight_map": index,
             "source_bytes": source.nbytes, "source_name": source.folder.name,
-            "calibration": {"shape": list(ids.shape), "rows_per_projection": min(rows, ids.numel()),
+            "calibration": {"shape": list(ids.shape),
+                            "rows_per_projection": 0 if mode == "fp8" else min(rows, ids.numel()),
                             "ids_sha256": hashlib.sha256(ids.contiguous().cpu().numpy().tobytes()).hexdigest()},
         }
         (folder / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
