@@ -99,6 +99,8 @@ def main(argv=None):
         export_model(a.model, a.out, ids, mode=a.mode, group_size=a.group_size,
                      device=a.device, batch_size=a.batch_size, rows=a.rows, backend=a.backend)
         return
+    if a.cmd == "bench" and a.out.exists():
+        parser.error("基准日志已存在，请指定新的 --out")
     with session(a.device) as (tp, device):
         model, source = load_model(a.model, device, tp, backend=a.backend,
                                    softcap=a.softcap, native=a.native)

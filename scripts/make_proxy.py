@@ -30,12 +30,12 @@ INSTRUCTIONS = (
 
 
 def entries(seed):
-    cases = list(product(TASKS, LANGS, SIZES))
+    cases = list(product(TASKS, LANGS, SIZES, INSTRUCTIONS))
     rng = random.Random(seed)
     rng.shuffle(cases)
-    for (task, rule, edges), language, size in cases:
+    for (task, rule, edges), language, size, instruction in cases:
         yield (f"请使用 {language} {task}。输入规模约为 {size}。{rule}。"
-               f"测试范围包括{edges}。{rng.choice(INSTRUCTIONS)}\n")
+               f"测试范围包括{edges}。{instruction}\n")
 
 
 def main():

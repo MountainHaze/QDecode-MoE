@@ -79,8 +79,11 @@ def checks(directory):
     tp_file = directory / "tp_check.json"
     if tp_file.exists():
         t = read(tp_file)
-        output.append(f"- 小模型 TP 对照结果为 {t['passed']}，最大绝对误差为 {t['max_abs']}，"
-                      f"跨卡 token 一致为 {t['tokens_equal']}。")
+        if t.get("status") == "incomplete":
+            output.append("- 小模型 TP 对照未完成。")
+        else:
+            output.append(f"- 小模型 TP 对照结果为 {t['passed']}，最大绝对误差为 {t['max_abs']}，"
+                          f"跨卡 token 一致为 {t['tokens_equal']}。")
     else:
         output.append("- 暂无小模型 TP 对照记录。")
     cuda = directory / "cuda"

@@ -36,6 +36,8 @@ def preflight(profile, model):
     if not shutil.which("nvcc") or not shutil.which("compute-sanitizer"):
         raise RuntimeError("需要带 nvcc 和 Compute Sanitizer 的完整 CUDA Toolkit")
     nvcc = capture("nvcc", "--version")
+    if profile["arch"] == "12.0" and "compute_120" not in capture("nvcc", "--list-gpu-arch"):
+        raise RuntimeError("当前 nvcc 无法生成 RTX 5060 所需的 compute_120 代码")
     if profile["cuda"] and (torch.version.cuda != profile["cuda"] or
                             f"release {profile['cuda']}," not in nvcc):
         raise RuntimeError("H200 验收档位要求 PyTorch cu130 和 CUDA Toolkit 13.0")
