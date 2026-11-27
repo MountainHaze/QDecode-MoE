@@ -1,0 +1,80 @@
+# QDecode Runtime
+
+用 PyTorch C++/CUDA Extension 实现的 Qwen2 / Qwen2.5 量化推理项目。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。原生 CUDA 算子面向 W4A16 小批量解码，长序列预填充保留 PyTorch 参考实现。
+
+**验证状态**　当前版本包含算子对照、双卡测试和基准采集脚本。目标 GPU 的测试结果尚未采集。
+
+| 入口 | 适用范围 |
+|---|---|
+| [RTX 5060 配置](configs/rtx5060.json) | 单卡 SM120。使用较小的 Qwen2.5 模型验证构建、生成和量化流程 |
+| [双 H200 配置](configs/h200x2.json) | Linux、CUDA 13.0、SM90、NCCL。目标为 Qwen2.5-Coder-32B，TP=2 |
+| [CUDA 说明](docs/cuda.md) | 包格式、尾部分组、当前流、10 组对照及四种 Sanitizer |
+| [量化设计](docs/quantization.md) | W4A16 激活感知校准、W8A8 SmoothQuant、E4M3 FP8 |
+| [注意力](docs/attention.md) | GQA、缓存偏移、softcap、掩码、SDPA 及 FlashAttention 2/4 |
+| [并行检查](docs/tp-check.md) | 以同一份权重比较 TP=1 和 TP=2，校验跨卡 token |
+| 逐步运行 | 独立构建、校准、中文交互、基准、错误定位 |
+| [参考资料](docs/references.md) | 官方接口、算法来源和格式差异 |
+
+## W4A16 解码路径
+
+- **Python**　[扩展加载器](qdecode/cuda_ext.py)通过 `torch.utils.cpp_extension.load` 编译两个源文件，使用 `torch.ops.qdecode_native.gemv` 调用原生算子。
+- **C++**　[算子绑定](qdecode/csrc/binding.cpp)通过 `TORCH_LIBRARY` 定义算子，注册 CUDA 实现，检查张量形状、类型和设备，并在输入设备的当前 CUDA 流上启动内核。
+- **CUDA C++**　[GEMV 内核](qdecode/csrc/gemv.cu)在同一内核中解包 INT4 权重、反量化并执行矩阵向量乘法，使用 FP32 累加和 warp 内归约。
+
+## 安装
+
+建议在 Linux 独立 Python 环境中使用。先按目标 GPU 安装带 CUDA 的 PyTorch、匹配的 CUDA Toolkit、宿主 C++ 编译器和 Compute Sanitizer。安装 PyTorch wheel 后仍需可用的 nvcc。双 H200 的验收入口要求 cu130 和 CUDA Toolkit 13.0，RTX 5060 要求编译器支持 compute_120。以下命令均从本仓库的根目录执行。
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -e ".[dev]"
+```
+
+模型目录需包含 config.json、本地 tokenizer、原始浮点 model.safetensors 或分片索引和对应权重。只支持稠密 Qwen2 架构，未实现滑动窗口或缩放 RoPE。项目不携带模型、密钥或训练语料，不会自动拉取模型。若选择外部 FlashAttention，请另行安装与硬件及 PyTorch 匹配的版本。
+
+## 一次完整的双卡验收
+
+替换下方模型路径。也可跳过代理文本生成，直接用自备 UTF-8 校准语料。使用新的输出目录，确保可容纳量化权重和日志。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+export QDECODE_MODEL=/models/Qwen2.5-Coder-32B
+python -m scripts.make_proxy --model "$QDECODE_MODEL" --out artifacts/proxy.txt
+python -m scripts.acceptance --profile h200x2 --model "$QDECODE_MODEL" \
+  --text artifacts/proxy.txt --out artifacts/h200-run01
+```
+
+入口先核对硬件和模型维度，再依次执行扩展构建、四种 Sanitizer、小模型并行对照、128 × 512 校准、浮点与 W4A16 测量、中文问答及报告生成。任一阶段失败会停止后续步骤。原始日志和权重均在输出目录，比较结果写入 `report.md`。中文回答见 `chinese.log`，需另外判断内容质量。
+
+## RTX 5060 单卡
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export QDECODE_MODEL=/models/Qwen2.5-Coder-0.5B
+python -m scripts.make_proxy --model "$QDECODE_MODEL" --tokens 1024 --out artifacts/small.txt
+python -m scripts.acceptance --profile rtx5060 --model "$QDECODE_MODEL" \
+  --text artifacts/small.txt --out artifacts/rtx-run01
+```
+
+单卡默认使用 8 × 128 校准样本，跳过跨卡对照。禁止将单卡小模型的结果标成双 H200 或 32B 数据。完整硬件验收会占用 GPU 和磁盘，普通开发只需选用下面的小型测试。
+
+## 测试入口
+
+```bash
+python -m pytest -q tests/test_attention.py tests/test_model.py tests/test_quant.py tests/test_checkpoint.py tests/test_report.py
+python -m pytest -q tests/test_cuda_ext.py
+python -m scripts.sanitize --tool all --out artifacts/sanitizer
+torchrun --standalone --nproc-per-node=2 -m scripts.check_tp --device cuda --out artifacts/tp_check.json
+```
+
+CPU 部分用小型随机模型。启用额外对照时，`QDECODE_TEST_HF=1` 用本地随机 Qwen2 对齐 Transformers，`QDECODE_TEST_CUDA=1` 比较校准后的解码内核，`QDECODE_TEST_FLASH=flash2` 或 `flash4` 选择外部后端。
+
+## 源码导航
+
+1. [校准](qdecode/calibrate.py) 使用前向钩子采样，按层释放权重，保存分片索引和 token 摘要。
+2. [量化](qdecode/quant.py) 依据校准误差选择输入缩放，导出 INT4、INT8 或 FP8 存储。
+3. [加载](qdecode/weights.py) 按 rank 切片。[模型](qdecode/model.py) 串起 RoPE、GQA、SwiGLU 和 KV 缓存。
+4. [原生解码](qdecode/csrc/gemv.cu) 在寄存器中解包，[C++ 绑定](qdecode/csrc/binding.cpp) 负责形状校验和 CUDA 流选择。
+5. [生成和计时](qdecode/generation.py) 共用同一条生成路径。[报告](scripts/report.py) 读取每轮原始记录重新计算指标。
