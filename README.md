@@ -12,7 +12,7 @@
 | [量化设计](docs/quantization.md) | W4A16 激活感知校准、W8A8 SmoothQuant、E4M3 FP8 |
 | [注意力](docs/attention.md) | GQA、缓存偏移、softcap、掩码、SDPA 及 FlashAttention 2/4 |
 | [并行检查](docs/tp-check.md) | 以同一份权重比较 TP=1 和 TP=2，校验跨卡 token |
-| 逐步运行 | 独立构建、校准、中文交互、基准、错误定位 |
+| [逐步运行](docs/commands.md) | 独立构建、校准、中文交互、基准、错误定位 |
 | [参考资料](docs/references.md) | 官方接口、算法来源和格式差异 |
 
 ## W4A16 解码路径
