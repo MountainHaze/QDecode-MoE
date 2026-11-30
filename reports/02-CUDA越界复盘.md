@@ -22,7 +22,7 @@ C++ 入口能确认参数张量的形状正确。即使形状完全匹配，CUDA
 
 令激活矩阵为 `X[M,K]`，压缩前的权重为 `W[N,K]`，输出为 `Y[M,N]`。每个 int32 压缩字保存连续八个 INT4 值，低四位对应最小列号。每个输出通道独立保存 `ceil(K / group_size)` 对缩放系数与零点。权重按 `(q - zero) × scale` 恢复。
 
-这里的 K 指当前设备实际收到的输入宽度。
+这里的 K 指当前设备实际收到的输入宽度。`scripts/check_tp.py` 将宽度为 1792 的 down 投影切到两张卡，每卡 K=896，恰好包含七个完整的量化组。
 
 在七组样例中，896 个权重对应 112 个压缩字，每 16 个字共享一组参数。当前内核让一个 warp 计算一个输出元素，各 lane 从自己的编号起步，每轮前进 32 个字。
 
@@ -97,3 +97,41 @@ if lane == 0:
 参考程序在 CPU 上按用例固定随机种子。它保留打包前的整数码值，从独立生成的 FP16 尺度和 uint8 零点恢复 FP32 权重，执行 FP32 矩阵乘，再舍入到 FP16。无效补位故意填 15。第 7 组在复制到设备后施加偏移，避免复制重新对齐输入。
 
 逐元素判据为 `abs(actual − expected) ≤ 0.001 + 0.002 × abs(expected)`。每组记录最大绝对误差，报告另取十组中的最大值。最大绝对误差不能脱离对应参考值直接与绝对容差比较。此处衡量同一份量化权重下的实现误差，未衡量量化造成的模型质量损失。
+
+## 6. 工具分工与验收证据
+
+| 工具 | 排查重点 | 覆盖局限 |
+| --- | --- | --- |
+| memcheck | 非法全局地址、错位向量读取、访问线程与源码行 | 同一分配内部的错行读取可能漏报 |
+| initcheck | 未初始化全局内存读取 | 已初始化但索引错误的数据仍可能被读到 |
+| synccheck | 无效同步原语、线程参与条件异常 | 不能据此断言数值归约正确 |
+| racecheck | 共享内存访问竞争 | 当前归约使用寄存器交换，不能靠它验证跨流依赖 |
+
+在 Linux 双 H200 主机的仓库根目录执行以下命令，先分卡定位，再验证跨设备切换。环境需预装匹配的 CUDA 版 PyTorch、CUDA Toolkit、Ninja 与 pytest，且 `compute-sanitizer` 在 PATH 中。扩展加载器已传入 `-lineinfo`。
+
+```bash
+export TORCH_CUDA_ARCH_LIST=9.0
+CUDA_VISIBLE_DEVICES=0 python -m scripts.sanitize --tool numeric --out reports/cuda/card0/numeric
+CUDA_VISIBLE_DEVICES=0 python -m scripts.sanitize --tool all --out reports/cuda/card0/checks
+CUDA_VISIBLE_DEVICES=1 python -m scripts.sanitize --tool all --out reports/cuda/card1/checks
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -q tests/test_cuda_ext.py
+```
+
+单独复查七组问题时，可将 `--tool all` 换为 `--tool memcheck` 并指定新的输出目录。脚本会让每种工具独立执行全部十组输入。上述命令对应的**预期证据路径**如下。
+
+| 路径 | 应核对的内容 |
+| --- | --- |
+| `reports/cuda/card0/numeric/numeric.json` | GPU、SM、PyTorch 与 CUDA 版本、架构列表、十组形状和误差 |
+| `reports/cuda/card0/checks/run_status.json` | 本次选中的四个工具是否全部完成及退出码 |
+| `reports/cuda/card0/checks/<tool>.log` | 工具是否实际插桩，是否出现错误、警告、跳过检查或设备不支持 |
+| `reports/cuda/card0/checks/<tool>.json` | 对应工具进程成功退出后发布的数值对照文件 |
+| `reports/cuda/card1/checks/` | 第二张卡的独立清单、日志和数值对照 |
+
+脚本先写临时数值文件，等待最外层工具进程结束后再决定是否发布。清单中的 `null` 表示未完成，0 表示正常退出且收到数值文件，86 为约定的工具错误码，87 表示未收到数值文件，127 表示进程启动失败。其他非零码原样保留。每次运行只记录当次选中的工具，复查时须同时检查清单、日志和数值结果。另应独立保存 pytest 的执行记录与跳过项。
+
+## 7. 剩余风险
+
+- **逻辑边界。** 即使内存检查无异常，错行读取也可能改变结果。建议补充相邻通道尺度交替取极值、单通道七组和末通道哨兵等确定性样例。
+- **运行环境。** 单卡脚本覆盖不了双卡通信顺序、并发请求或真实模型的解码负载。后续应记录目标 GPU、驱动、工具链、源代码版本和完整命令，分别归档单卡、双卡与整模证据。
+
+相关实现见 `qdecode/csrc/gemv.cu`、`qdecode/csrc/binding.cpp`、`qdecode/cuda_ext.py` 和 `scripts/sanitize.py`。
