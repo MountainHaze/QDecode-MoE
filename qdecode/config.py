@@ -26,6 +26,13 @@ class ModelConfig:
             raise ValueError("需要使用 SiLU 的 Qwen2/Qwen2.5 稠密模型")
         if raw.get("use_sliding_window") or raw.get("rope_scaling"):
             raise ValueError("当前不支持滑动窗口或缩放 RoPE，请先核对模型配置")
+        rope = raw.get("rope_parameters") or {}
+        if not isinstance(rope, dict) or rope.get("rope_type", "default") != "default":
+            raise ValueError("仅支持默认旋转位置编码")
+        if "rope_theta" in rope:
+            raw["rope_theta"] = rope["rope_theta"]
+        if any(t != "full_attention" for t in (raw.get("layer_types") or [])):
+            raise ValueError("当前只支持全注意力层")
         if raw.get("quantization_config"):
             raise ValueError("请传入原始浮点模型，或 qdecode 导出的目录，不能混用第三方打包格式")
         cfg = cls(**{f.name: raw[f.name] for f in fields(cls) if f.name in raw})

@@ -38,6 +38,12 @@ class Parallel:
             dist.all_reduce(partial, op=dist.ReduceOp.SUM)
         return partial
 
+    def maximum(self, local):
+        # O/down 的输入按 K 切分。逐 token 量化必须使用切分前的全局绝对最大值。
+        if self.size > 1:
+            dist.all_reduce(local, op=dist.ReduceOp.MAX)
+        return local
+
     def check_tokens(self, ids):
         # 不从 rank 0 广播答案，否则会掩盖不同 rank 的解码差异。
         if self.size > 1:

@@ -121,3 +121,19 @@ def test_calibrated_cuda_gemv_matches_torch():
     q.use_cuda_kernel = False
     torch.testing.assert_close(native, q(x), rtol=3e-3, atol=3e-3)
 
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_column_chunks_share_activation_scale(dtype):
+    from qdecode.quant import _encode_rows
+
+    x = torch.tensor([[1.0, -0.5, 123.0, 2.0], [-13.0, 0.5, 0.0, 0.0]])
+    full, scales = _encode_rows(x, dtype, torch.float32)
+
+    class SimulatedRanks:
+        def maximum(self, local):
+            return x.abs().amax(1)
+
+    for i, chunk in enumerate(x.chunk(2, dim=1)):
+        codes, local_scales = _encode_rows(chunk, dtype, torch.float32, tp=SimulatedRanks())
+        torch.testing.assert_close(scales, local_scales)
+        torch.testing.assert_close(codes.float(), full[:, i * 2:i * 2 + 2].float())

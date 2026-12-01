@@ -229,11 +229,14 @@ def _eight_dtype(mode: str) -> torch.dtype:
 
 
 def _encode_rows(
-    values: Tensor, code_dtype: torch.dtype, scale_dtype: torch.dtype
+    values: Tensor, code_dtype: torch.dtype, scale_dtype: torch.dtype, *, tp=None
 ) -> tuple[Tensor, Tensor]:
     """沿最后一维量化。权重每个输出通道一个步长，激活每个 token 一个步长。"""
     limit = 127 if code_dtype == torch.int8 else torch.finfo(code_dtype).max
-    scales = _store_scale(values.abs().amax(dim=1) / limit, scale_dtype)
+    peak = values.abs().amax(dim=1)
+    if tp is not None:
+        peak = tp.maximum(peak)
+    scales = _store_scale(peak / limit, scale_dtype)
     codes = (values / scales.float()[:, None]).clamp_(-limit, limit)
     if code_dtype == torch.int8:
         codes.round_()
@@ -255,13 +258,14 @@ class _EightBitLinear(_QuantLinear):
             raise ValueError("8 位权重与缩放向量必须位于同一设备")
         self.register_buffer("qweight", qweight.detach().contiguous())
         self.register_buffer("scales", scales.detach().contiguous())
+        self.input_tp = None
 
     def dequantize(self) -> Tensor:
         return self.qweight.to(self.scales.dtype) * self.scales[:, None]
 
     def forward(self, x: Tensor) -> Tensor:
         flat = self._prepare(x)
-        qx, sx = _encode_rows(flat.float(), self.qweight.dtype, torch.float32)
+        qx, sx = _encode_rows(flat.float(), self.qweight.dtype, torch.float32, tp=self.input_tp)
         out = flat.new_empty((len(flat), self.out_features))
         # 避免外部 autocast 将整数量级的累加转为 FP16，导致中间值溢出。
         with torch.autocast(device_type=x.device.type, enabled=False):
@@ -335,4 +339,3 @@ def linear_from_state_dict(
             raise TypeError("qweight 存储类型与量化模式不一致")
         return _EightBitLinear(state["qweight"], state["scales"], **args)
     raise ValueError(f"未知量化模式 {mode!r}")
-

@@ -96,9 +96,12 @@ class Weights:
                     axis = 1
             state[key] = self.read(prefix + key, device, None, tp if axis is not None else None,
                                    0 if axis is None else axis)
-        return linear_from_state_dict(
+        result = linear_from_state_dict(
             state, self.mode, group_size=self.group_size, use_cuda_kernel=native
         )
+        if not column and not is_w4:
+            result.input_tp = tp
+        return result
 
 
 @torch.no_grad()

@@ -71,5 +71,6 @@ with torch.inference_mode():
 
 `W4Linear.dequantize()` 会分配完整的浮点权重，只适合离线对照。常规推理和量化搜索均按输出通道分块处理。用于对照的公式为 `F.linear(x / q.input_scale, q.dequantize(), q.bias)`。保存时需在模型元数据中另外记录模式和组宽，以便使用 `linear_from_state_dict` 重建。
 
-参考路径的测试入口是 `python -m pytest tests/test_quant.py`。该文件中涉及真实编译的集成用例需先设置环境变量 `QDECODE_TEST_CUDA=1`。示例和测试用例均不代表实测结果。
+W8A8 和 FP8 的 O/down 行并行层在计算激活步长前对每个 token 的绝对最大值做一次跨卡 MAX 归约。这样不同分片使用相同的输入尺度。W4A16 仅量化权重，不需要这次额外通信。
 
+参考路径的测试入口是 `python -m pytest tests/test_quant.py`。该文件中涉及真实编译的集成用例需先设置环境变量 `QDECODE_TEST_CUDA=1`。示例和测试用例均不代表实测结果。
