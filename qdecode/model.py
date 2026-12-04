@@ -1,4 +1,4 @@
-"""Qwen2 的推理图。权重名与原始 safetensors 一致，KV 缓存属于单次请求。"""
+"""Qwen2 与 Qwen3-MoE 的推理图。KV 缓存属于单次请求。"""
 
 from dataclasses import dataclass, field
 
@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .attention import attention
+from .moe import SparseMoE
 from .parallel import Parallel
 
 
@@ -54,9 +55,9 @@ def rotate(x, table):
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, width=None):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(cfg.hidden_size))
+        self.weight = nn.Parameter(torch.ones(cfg.hidden_size if width is None else width))
         self.eps = cfg.rms_norm_eps
 
     def forward(self, x):
@@ -73,10 +74,13 @@ class SelfAttention(nn.Module):
         self.q_heads = cfg.num_attention_heads // tp.size
         self.kv_heads = cfg.num_key_value_heads // tp.size
         h = cfg.hidden_size
-        self.q_proj = nn.Linear(h, self.q_heads * self.dim)
-        self.k_proj = nn.Linear(h, self.kv_heads * self.dim)
-        self.v_proj = nn.Linear(h, self.kv_heads * self.dim)
+        self.q_proj = nn.Linear(h, self.q_heads * self.dim, bias=cfg.attention_bias)
+        self.k_proj = nn.Linear(h, self.kv_heads * self.dim, bias=cfg.attention_bias)
+        self.v_proj = nn.Linear(h, self.kv_heads * self.dim, bias=cfg.attention_bias)
         self.o_proj = nn.Linear(self.q_heads * self.dim, h, bias=False)
+        # Qwen3-MoE 每个头单独求均方根，缩放参数在同类头间共享。
+        self.q_norm = RMSNorm(cfg, self.dim) if cfg.is_moe else nn.Identity()
+        self.k_norm = RMSNorm(cfg, self.dim) if cfg.is_moe else nn.Identity()
 
     def forward(self, hidden, table, layer, cache, backend, softcap):
         batch, length, _ = hidden.shape
@@ -84,8 +88,8 @@ class SelfAttention(nn.Module):
         def heads(t, n):
             return t.view(batch, length, n, self.dim).transpose(1, 2)
 
-        q = rotate(heads(self.q_proj(hidden), self.q_heads), table)
-        k = rotate(heads(self.k_proj(hidden), self.kv_heads), table)
+        q = rotate(self.q_norm(heads(self.q_proj(hidden), self.q_heads)), table)
+        k = rotate(self.k_norm(heads(self.k_proj(hidden), self.kv_heads)), table)
         v = heads(self.v_proj(hidden), self.kv_heads)
         if cache is not None:
             k, v = cache.append(layer, k, v)
@@ -109,12 +113,12 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg, tp=Parallel()):
+    def __init__(self, cfg, tp=Parallel(), expert_layout="tp"):
         super().__init__()
         self.input_layernorm = RMSNorm(cfg)
         self.self_attn = SelfAttention(cfg, tp)
         self.post_attention_layernorm = RMSNorm(cfg)
-        self.mlp = MLP(cfg, tp)
+        self.mlp = SparseMoE(cfg, tp, expert_layout) if cfg.is_moe else MLP(cfg, tp)
 
     def forward(self, x, table, layer=0, cache=None, backend="auto", softcap=None):
         x = x + self.self_attn(self.input_layernorm(x), table, layer, cache, backend, softcap)
@@ -122,12 +126,13 @@ class Block(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, cfg, tp=Parallel(), backend="auto", softcap=None):
+    def __init__(self, cfg, tp=Parallel(), backend="auto", softcap=None, expert_layout="tp"):
         super().__init__()
-        cfg.check(tp.size)
+        cfg.check(tp.size, expert_layout)
         self.cfg, self.tp, self.backend, self.softcap = cfg, tp, backend, softcap
+        self.expert_layout = expert_layout
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(Block(cfg, tp) for _ in range(cfg.num_hidden_layers))
+        self.layers = nn.ModuleList(Block(cfg, tp, expert_layout) for _ in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
