@@ -1,6 +1,7 @@
 """按层、按 rank 读取本地 safetensors，避免每个进程先构造一份完整 32B 模型。"""
 
 import json
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import torch
@@ -37,6 +38,7 @@ class Weights:
         for name in set(self.files.values()):
             if Path(name).name != name or not name.endswith(".safetensors"):
                 raise ValueError(f"分片必须是本目录内的 safetensors 文件：{name}")
+        self._opened = None
         self.mode = self.meta["mode"]
         self.group_size = self.meta.get("group_size", 128)
 
@@ -44,9 +46,31 @@ class Weights:
     def nbytes(self):
         return sum((self.folder / p).stat().st_size for p in set(self.files.values()))
 
+    @contextmanager
+    def layer_handles(self):
+        """一层的数百个专家张量共享句柄，避免重复解析分片索引。"""
+        if self._opened is not None:
+            raise RuntimeError("不能嵌套分片会话")
+        with ExitStack() as stack:
+            self._opened = (stack, {})
+            try:
+                yield
+            finally:
+                self._opened = None
+
+    def _reader(self, path):
+        def create():
+            return safe_open(str(path), framework="pt", device="cpu")
+        if self._opened is None:
+            return create()
+        stack, opened = self._opened
+        if path not in opened:
+            opened[path] = stack.enter_context(create())
+        return nullcontext(opened[path])
+
     def read(self, name, device, dtype=None, tp=None, dim=0):
         path = self.folder / self.files[name]
-        with safe_open(str(path), framework="pt", device="cpu") as f:
+        with self._reader(path) as f:
             if tp is not None and tp.size > 1:
                 view = f.get_slice(name)
                 shape = view.get_shape()
@@ -60,10 +84,12 @@ class Weights:
 
     def linear(self, layer, name, tp, device, dtype, native):
         prefix = f"model.layers.{layer}.{name}."
-        column = name in COLUMN
-        if not column and name not in ROW:
+        expert = name.startswith("mlp.experts.")
+        axis_name = "mlp." + name.rsplit(".", 1)[-1] if expert else name
+        column = axis_name in COLUMN
+        if not column and axis_name not in ROW:
             raise KeyError(name)
-        bias = name in COLUMN[:3]
+        bias = self.cfg.attention_bias and name in COLUMN[:3]
         if self.mode == "float":
             weight = self.read(prefix + "weight", device, dtype, tp, 0 if column else 1)
             with torch.device("meta"):
@@ -80,7 +106,10 @@ class Weights:
         columns = ["packed", "scales", "zeros"] if is_w4 else ["qweight", "scales"]
         state = {}
         if is_w4 and not column and tp.size > 1:
-            k = self.cfg.hidden_size if name == ROW[0] else self.cfg.intermediate_size
+            if name == ROW[0]:
+                k = self.cfg.num_attention_heads * self.cfg.head_dim
+            else:
+                k = self.cfg.moe_intermediate_size if expert else self.cfg.intermediate_size
             tp.bounds(k)
             if (k // tp.size) % self.group_size or (k // tp.size) % 8:
                 raise ValueError(f"{name} 的行分片必须与 INT4 字及量化组边界对齐")
@@ -105,20 +134,27 @@ class Weights:
 
 
 @torch.no_grad()
-def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, native=False):
+def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, native=False,
+               expert_layout="tp"):
     source = Weights(folder)
     cfg = source.cfg
     device = torch.device(device)
     if native and (source.mode != "w4a16" or device.type != "cuda"):
         raise ValueError("--native 仅适用于 CUDA 上的 W4A16 权重")
+    cfg.check(tp.size, expert_layout)
     if source.mode == "float":
-        dtype = torch.float16 if device.type == "cuda" else torch.float32
+        dtype = torch.bfloat16 if cfg.is_moe else (
+            torch.float16 if device.type == "cuda" else torch.float32
+        )
     else:
-        dtype = {"float16": torch.float16, "float32": torch.float32}[source.meta["dtype"]]
-        if native and dtype != torch.float16:
-            raise ValueError("原生解码需要在 FP16 精度下导出的 W4A16 存档")
+        dtype = {"float16": torch.float16, "float32": torch.float32,
+                 "bfloat16": torch.bfloat16}[source.meta["dtype"]]
+        if native and dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("原生解码要求使用 FP16 或 BF16 权重存档")
+        if cfg.is_moe and (source.mode != "w4a16" or dtype != torch.bfloat16):
+            raise ValueError("Qwen3 MoE 的存档必须使用 W4A16 和 BF16 残差路径")
     with torch.device("meta"):
-        model = Decoder(cfg, tp, backend, softcap)
+        model = Decoder(cfg, tp, backend, softcap, expert_layout=expert_layout)
 
     def param(key):
         return torch.nn.Parameter(source.read(key, device, dtype), requires_grad=False)
@@ -129,16 +165,35 @@ def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, n
     if model.embed_tokens.weight.shape != (cfg.vocab_size, cfg.hidden_size):
         raise ValueError("词表和 embedding 维度不一致")
     for i, layer in enumerate(model.layers):
-        for key in ("input_layernorm", "post_attention_layernorm"):
-            getattr(layer, key).weight = param(f"model.layers.{i}.{key}.weight")
-        for name in COLUMN + ROW:
-            parent, attr = name.split(".")
-            target = getattr(layer, parent)
-            ref = getattr(target, attr)
-            module = source.linear(i, name, tp, device, dtype, native)
-            if (module.in_features, module.out_features) != (ref.in_features, ref.out_features):
-                raise ValueError(f"第 {i} 层 {name} 分片形状错误")
-            setattr(target, attr, module)
+        # EP 只枚举本卡持有的全局专家编号，不能再把单个专家切成两半。
+        with source.layer_handles():
+            prefix = f"model.layers.{i}."
+            norms = ["input_layernorm", "post_attention_layernorm"]
+            if cfg.is_moe:
+                norms.extend(["self_attn.q_norm", "self_attn.k_norm", "mlp.gate"])
+            for name in norms:
+                target = layer.get_submodule(name)
+                value = param(prefix + name + ".weight")
+                if target.weight.shape != value.shape:
+                    raise ValueError(f"{prefix}{name} 的权重尺寸不匹配")
+                target.weight = value
+
+            names = list(COLUMN[:3]) + [ROW[0]]
+            if cfg.is_moe:
+                names.extend(f"mlp.experts.{idx}.{proj}" for idx in layer.mlp.experts
+                             for proj in ("gate_proj", "up_proj", "down_proj"))
+            else:
+                names.extend((*COLUMN[3:], ROW[1]))
+            for name in names:
+                parent, attr = name.rsplit(".", 1)
+                target = layer.get_submodule(parent)
+                ref = getattr(target, attr)
+                full_expert = expert_layout == "ep" and name.startswith("mlp.experts.")
+                shard = Parallel() if full_expert else tp
+                module = source.linear(i, name, shard, device, dtype, native)
+                if (module.in_features, module.out_features) != (ref.in_features, ref.out_features):
+                    raise ValueError(f"第 {i} 层 {name} 分片形状错误")
+                setattr(target, attr, module)
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise ValueError("存在未加载的权重")
     return model.eval(), source
