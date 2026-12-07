@@ -10,7 +10,7 @@
 void launch_qdecode_gemv(
     const void* x, const int32_t* packed, const void* scales, const uint8_t* zeros,
     void* output, int64_t m, int64_t n, int64_t k, int64_t group_size,
-    cudaStream_t stream);
+    bool bf16, cudaStream_t stream);
 
 namespace {
 at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
@@ -22,8 +22,9 @@ at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
     TORCH_CHECK(tensor->dim() == 2 && tensor->is_contiguous(),
                 "all inputs must be contiguous matrices");
   }
-  TORCH_CHECK(x.scalar_type() == at::kHalf && scales.scalar_type() == at::kHalf,
-              "x and scales must be float16");
+  const bool bf16 = x.scalar_type() == at::kBFloat16;
+  TORCH_CHECK((x.scalar_type() == at::kHalf || bf16) && scales.scalar_type() == x.scalar_type(),
+              "x and scales must have matching float16 or bfloat16 dtype");
   TORCH_CHECK(packed.scalar_type() == at::kInt && zeros.scalar_type() == at::kByte,
               "packed must be int32 and zeros must be uint8");
   const int64_t m = x.size(0), k = x.size(1), n = packed.size(0);
@@ -41,9 +42,9 @@ at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
   if (output.numel() == 0) return output;
   const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
   launch_qdecode_gemv(
-      x.data_ptr<at::Half>(), packed.data_ptr<int32_t>(), scales.data_ptr<at::Half>(),
-      zeros.data_ptr<uint8_t>(), output.data_ptr<at::Half>(), m, n, k, group_size,
-      stream.stream());
+      x.data_ptr(), packed.data_ptr<int32_t>(), scales.data_ptr(),
+      zeros.data_ptr<uint8_t>(), output.data_ptr(), m, n, k, group_size,
+      bf16, stream.stream());
   // 仅检查提交错误，不在每个算子末尾同步整张卡。
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;

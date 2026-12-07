@@ -43,7 +43,7 @@ def gemv(
     zeros: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
-    """计算 x @ dequant(packed).T，输入和输出均为连续 FP16 矩阵。
+    """计算 x @ dequant(packed).T，输入和输出为同类型的连续 FP16 或 BF16 矩阵。
 
     packed 的 int32 字中最低四位对应最小的 K 索引；各输出通道独立分组。
     仅用于推理，不实现反向传播。输入设备的当前 CUDA 流决定执行顺序。
