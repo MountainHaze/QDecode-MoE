@@ -74,14 +74,24 @@ def _write_shard(directory, filename, tensors, mapping):
     mapping.update({k: filename for k in tensors})
 
 
+def verify_coverage(coverage, cfg, nrows):
+    """所有专家，包括路由零命中的专家，都必须获得同样多的校准输入。"""
+    experts = coverage["experts"]
+    if set(experts) != {str(i) for i in range(cfg.num_experts)}:
+        raise ValueError("全专家校准缺少专家编号")
+    for idx, item in experts.items():
+        if item["statistics_rows"] != nrows or item["down_statistics_rows"] != nrows:
+            raise ValueError(f"专家 {idx} 未完成全样本校准")
+
+
 @torch.inference_mode()
 def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="cuda",
-                 batch_size=1, rows=256, backend="auto"):
+                 batch_size=1, rows=256, backend="auto", chunk_rows=256):
     source = Weights(source_dir)
     if source.mode != "float":
         raise ValueError("量化必须从浮点模型开始")
     cfg = source.cfg
-    if ids.ndim != 2 or min(*ids.shape, group_size, batch_size, rows) <= 0:
+    if ids.ndim != 2 or min(*ids.shape, group_size, batch_size, rows, chunk_rows) <= 0:
         raise ValueError("请输入非空的二维校准 token 和正数参数")
     if ids.size(1) > cfg.max_position_embeddings or ids.min() < 0 or ids.max() >= cfg.vocab_size:
         raise ValueError("校准 token 超过模型允许的范围")
@@ -91,7 +101,10 @@ def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="
         raise ValueError("导出使用单个进程，导出完成后可用 torchrun 加载同一份权重")
     device = torch.device(device)
     rows = min(rows, 256)
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    if cfg.is_moe and mode != "w4a16":
+        raise ValueError("Qwen3 MoE 导出采用 W4A16。其他精度参考路径适用于稠密模型")
+    dtype = torch.bfloat16 if cfg.is_moe else (torch.float16 if device.type == "cuda" else torch.float32)
+    expert_coverage = {}
     target = Path(out).resolve()
     if target.exists():
         raise FileExistsError(f"请指定尚不存在的输出目录，避免覆盖已有权重：{target}")
@@ -116,19 +129,32 @@ def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="
             prefix = f"model.layers.{i}."
             with torch.device("meta"):
                 block = Block(cfg)
-            state = {k: source.read(prefix + k, device, dtype) for k in block.state_dict()}
+            with source.layer_handles():
+                state = {k: source.read(prefix + k, device, dtype) for k in block.state_dict()}
             block.load_state_dict(state, assign=True, strict=True)
             del state
-            acts = observe_layer(block.eval(), hidden, cfg, device, batch_size, rows, backend)
-            tensors = {prefix + name: t.cpu() for name, t in block.state_dict().items()
-                       if name in ("input_layernorm.weight", "post_attention_layernorm.weight")}
-            for name in COLUMN + ROW:
-                quant = quantize_linear(block.get_submodule(name), mode,
-                                        calibration=acts[name].to(device), group_size=group_size)
-                tensors.update({prefix + name + "." + k: v.cpu() for k, v in quant.state_dict().items()})
-                del quant
+            if cfg.is_moe:
+                from .moe_calibration import quantize_moe_layer
+                packed, coverage = quantize_moe_layer(
+                    block.eval(), hidden, cfg, device, group_size=group_size,
+                    batch_size=batch_size, backend=backend, chunk_rows=chunk_rows,
+                )
+                verify_coverage(coverage, cfg, ids.numel())
+                expert_coverage[str(i)] = coverage
+                tensors = {prefix + key: value for key, value in packed.items()}
+                del packed
+            else:
+                acts = observe_layer(block.eval(), hidden, cfg, device, batch_size, rows, backend)
+                tensors = {prefix + name: t.cpu() for name, t in block.state_dict().items()
+                           if name in ("input_layernorm.weight", "post_attention_layernorm.weight")}
+                for name in COLUMN + ROW:
+                    quant = quantize_linear(block.get_submodule(name), mode,
+                                            calibration=acts[name].to(device), group_size=group_size)
+                    tensors.update({prefix + name + "." + k: v.cpu() for k, v in quant.state_dict().items()})
+                    del quant
+                del acts
             _write_shard(folder, f"layer-{i:04d}.safetensors", tensors, index)
-            del block, acts, tensors
+            del block, tensors
             print(f"已导出 {i+1}/{cfg.num_hidden_layers} 层", flush=True)
 
         for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
@@ -144,6 +170,16 @@ def export_model(source_dir, out, ids, *, mode="w4a16", group_size=128, device="
                             "rows_per_projection": 0 if mode == "fp8" else min(rows, ids.numel()),
                             "ids_sha256": hashlib.sha256(ids.contiguous().cpu().numpy().tobytes()).hexdigest()},
         }
+        if cfg.is_moe:
+            # 明细单独保存，避免把数千个专家的统计数据复制到每次推理日志。
+            evidence = "expert-coverage.json"
+            (folder / evidence).write_text(json.dumps(expert_coverage, indent=2), encoding="utf-8")
+            manifest["calibration"].update({
+                "rows_per_projection": ids.numel(), "routing": "all-experts",
+                "search_rows": expert_coverage["0"]["search_rows"],
+                "experts_per_layer": cfg.num_experts, "layers": cfg.num_hidden_layers,
+                "chunk_rows": chunk_rows, "coverage_file": evidence,
+            })
         (folder / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         folder.rename(target)
     return target
