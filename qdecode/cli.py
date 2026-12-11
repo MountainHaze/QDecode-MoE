@@ -33,10 +33,14 @@ def _parser():
             p.add_argument("--length", type=int, default=512)
             p.add_argument("--batch-size", type=int, default=1)
             p.add_argument("--rows", type=int, default=256)
+            p.add_argument("--chunk-rows", type=int, default=256,
+                           help="MoE 全专家统计每次处理的行数，不改变总覆盖量")
             p.add_argument("--group-size", type=int, default=128)
             continue
         p.add_argument("--native", action="store_true", help="在小批解码时启用 W4A16 CUDA 扩展")
         p.add_argument("--softcap", type=float)
+        p.add_argument("--expert-layout", choices=("tp", "ep"), default="tp",
+                       help="MoE 专家按中间维或专家编号切分，注意力始终使用 TP")
         p.add_argument("--tokens", type=int, default=64)
         p.add_argument("--chunk", type=int, default=512)
         p.add_argument("--chat", action="store_true", help="使用本地指令模型的对话模板")
@@ -97,13 +101,14 @@ def main(argv=None):
         from .calibrate import calibration_tokens, export_model
         ids = calibration_tokens(tok, a.text, a.samples, a.length)
         export_model(a.model, a.out, ids, mode=a.mode, group_size=a.group_size,
-                     device=a.device, batch_size=a.batch_size, rows=a.rows, backend=a.backend)
+                     device=a.device, batch_size=a.batch_size, rows=a.rows, backend=a.backend,
+                     chunk_rows=a.chunk_rows)
         return
     if a.cmd == "bench" and a.out.exists():
         parser.error("基准日志已存在，请指定新的 --out")
     with session(a.device) as (tp, device):
         model, source = load_model(a.model, device, tp, backend=a.backend,
-                                   softcap=a.softcap, native=a.native)
+                                   softcap=a.softcap, native=a.native, expert_layout=a.expert_layout)
         if a.native:
             from .cuda_ext import load_extension
             load_extension()

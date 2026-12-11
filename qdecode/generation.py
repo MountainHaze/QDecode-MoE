@@ -87,6 +87,8 @@ def benchmark(model, source, ids, *, count=64, repeats=3, warmup=1, prefill_chun
         "torch": str(torch.__version__), "cuda": torch.version.cuda, "hardware": hw,
         "arch_list": os.getenv("TORCH_CUDA_ARCH_LIST", "auto"), "tp": tp.size,
         "mode": source.mode, "config": asdict(model.cfg), "native": native,
+        "expert_layout": model.expert_layout if model.cfg.is_moe else "dense",
+        "residual_dtype": str(model.embed_tokens.weight.dtype), "group_size": source.meta.get("group_size"),
         "backend": model.backend, "softcap": model.softcap, "prefill_chunk": prefill_chunk,
         "weights_bytes": source.nbytes, "prompt_sha256": _digest(ids),
         "prompt_tokens": ids.size(1), "output_tokens": count, "warmup": warmup,

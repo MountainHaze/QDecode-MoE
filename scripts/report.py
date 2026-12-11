@@ -42,6 +42,10 @@ def compare(base, trial):
                   "origin_name", "torch", "cuda", "schema"):
         if base[field] != trial[field]:
             raise ValueError(f"两组测量的 {field} 不一致，拒绝计算增幅")
+    if base.get("expert_layout", "dense") != trial.get("expert_layout", "dense"):
+        raise ValueError("浮点和量化的专家布局不同，不应归因于量化")
+    if base.get("residual_dtype") != trial.get("residual_dtype"):
+        raise ValueError("浮点与量化的残差数据类型不同")
     a, ap = metrics(base)
     b, bp = metrics(trial)
 
@@ -54,6 +58,7 @@ def compare(base, trial):
         f"两次记录分别采于 {base['timestamp_utc']} 和 {trial['timestamp_utc']}。",
         f"设备为 {names}。使用 PyTorch {trial['torch']}，CUDA {trial['cuda']}，TP={trial['tp']}。",
         f"模型目录为 {base['origin_name']}。注意力后端为 {base['backend']}，原生 W4 解码为 {trial['native']}。",
+        f"专家布局为 {base.get('expert_layout', 'dense')}，残差精度为 {base.get('residual_dtype', '未记录')}。",
         f"输入 {base['prompt_tokens']} 个 token，每次固定输出 {base['output_tokens']} 个 token，"
         f"预热 {base['warmup']} 次，正式测量 {base['repeats']} 次。",
         f"校准样本形状为 {(trial.get('calibration') or {}).get('shape', '未提供')}。",
