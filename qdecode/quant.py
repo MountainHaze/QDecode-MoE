@@ -80,24 +80,34 @@ def _samples(calibration: Tensor, weight: Tensor) -> Tensor:
     return x
 
 
-def _select_scale(weight: Tensor, x: Tensor, group_size: int) -> Tensor:
+def _select_scale(
+    weight: Tensor,
+    x: Tensor,
+    group_size: int,
+    *,
+    mean_abs: Tensor | None = None,
+    chunk_rows: int = 256,
+) -> Tensor:
     """对每个候选缩放向量实际量化，用线性层输出的平方误差选优。"""
     n, k = weight.shape
-    a = x.abs().mean(dim=0).clamp_min(1e-6)
+    # MoE 路径的 mean_abs 来自全部位置，x 只存放每条样本的代表位置。
+    a = (x.abs().mean(dim=0) if mean_abs is None else mean_abs).clamp_min(1e-6)
     a = a / (a.amin() * a.amax()).sqrt()
     candidates = torch.stack([a.pow(r).clamp_(1 / 16, 16) for r in (0, 0.25, 0.5, 0.75, 1)])
     candidates = candidates.to(weight.dtype)
     # 候选 0 是全 1 基线；损失相同（如校准数据全零）时优先保留原始尺度。
     losses = torch.zeros(len(candidates), device=weight.device, dtype=torch.float32)
-    inputs = (x.to(weight.dtype)[None] / candidates[:, None]).float()
-    for rows in _blocks(n, k):
-        w = weight[rows]
-        ref = F.linear(x, w.float())
-        for i, scale in enumerate(candidates):
-            packed, steps, zeros = _quant4(w, scale, group_size)
-            restored = _restore(packed, steps, zeros, k, group_size)
-            pred = F.linear(inputs[i], restored.float())
-            losses[i] += (pred - ref).square().sum()
+    for start in range(0, len(x), chunk_rows):
+        probe = x[start : start + chunk_rows].to(device=weight.device, dtype=torch.float32)
+        inputs = (probe.to(weight.dtype)[None] / candidates[:, None]).float()
+        for rows in _blocks(n, k):
+            w = weight[rows]
+            ref = F.linear(probe, w.float())
+            for i, scale in enumerate(candidates):
+                packed, steps, zeros = _quant4(w, scale, group_size)
+                restored = _restore(packed, steps, zeros, k, group_size)
+                pred = F.linear(inputs[i], restored.float())
+                losses[i] += (pred - ref).square().sum()
     losses = torch.nan_to_num(losses, nan=float("inf"), posinf=float("inf"))
     return candidates[losses.argmin()].clone()
 
@@ -133,7 +143,7 @@ class _QuantLinear(nn.Module):
 
 
 class W4Linear(_QuantLinear):
-    """按输入通道分组的非对称 INT4 权重，解码时可选融合 CUDA 内核。"""
+    """按输入通道分组的非对称 INT4 权重，支持 FP16 或 BF16 融合解码。"""
 
     def __init__(
         self,
@@ -190,7 +200,8 @@ class W4Linear(_QuantLinear):
         if (
             self.use_cuda_kernel
             and flat.is_cuda
-            and flat.dtype == self.scales.dtype == torch.float16
+            and flat.dtype == self.scales.dtype
+            and flat.dtype in (torch.float16, torch.bfloat16)
             and 0 < flat.shape[0] <= 8
         ):
             from .cuda_ext import gemv
@@ -204,11 +215,21 @@ class W4Linear(_QuantLinear):
 
 
 def _w4_linear(
-    weight: Tensor, bias: Tensor | None, x: Tensor | None, group_size: int, use_cuda_kernel: bool
+    weight: Tensor,
+    bias: Tensor | None,
+    x: Tensor | None,
+    group_size: int,
+    use_cuda_kernel: bool,
+    *,
+    mean_abs: Tensor | None = None,
+    chunk_rows: int = 256,
 ) -> W4Linear:
     _check_group(group_size)
     n, k = weight.shape
-    input_scale = weight.new_ones((k,)) if x is None else _select_scale(weight, x, group_size)
+    input_scale = (
+        weight.new_ones((k,)) if x is None
+        else _select_scale(weight, x, group_size, mean_abs=mean_abs, chunk_rows=chunk_rows)
+    )
     packed = weight.new_empty((n, (k + 7) // 8), dtype=torch.int32)
     scales = weight.new_empty((n, (k + group_size - 1) // group_size))
     zeros = torch.empty_like(scales, dtype=torch.uint8)
@@ -217,6 +238,28 @@ def _w4_linear(
     return W4Linear.from_packed(
         packed, scales, zeros, in_features=k, group_size=group_size,
         input_scale=input_scale, bias=bias, use_cuda_kernel=use_cuda_kernel,
+    )
+
+
+@torch.no_grad()
+def quantize_w4_with_stats(
+    linear: nn.Linear,
+    mean_abs: Tensor,
+    probes: Tensor,
+    *,
+    group_size: int,
+    chunk_rows: int = 256,
+) -> W4Linear:
+    """复用流式统计，按块读取全部代表行，绕过稠密路径的 256 行抽样上限。"""
+    k = linear.in_features
+    if mean_abs.shape != (k,) or probes.ndim != 2 or probes.shape[1] != k:
+        raise ValueError("统计向量和代表行的输入维度必须与投影一致")
+    if chunk_rows < 1 or not len(probes):
+        raise ValueError("代表行数和 chunk_rows 必须为正")
+    mean_abs = mean_abs.to(device=linear.weight.device, dtype=torch.float32)
+    return _w4_linear(
+        linear.weight, linear.bias, probes, group_size, False,
+        mean_abs=mean_abs, chunk_rows=chunk_rows,
     )
 
 
