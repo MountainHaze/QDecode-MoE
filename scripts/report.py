@@ -89,7 +89,7 @@ def checks(directory):
         else:
             output.append(f"- 小模型 TP 对照结果为 {t['passed']}，最大绝对误差为 {t['max_abs']}，"
                           f"跨卡 token 一致为 {t['tokens_equal']}。")
-    else:
+    elif not (directory / "moe_check.json").exists():
         output.append("- 暂无小模型 TP 对照记录。")
     cuda = directory / "cuda"
     status = read(cuda / "run_status.json") if (cuda / "run_status.json").is_file() else {}
@@ -109,11 +109,62 @@ def checks(directory):
     return output
 
 
+def moe_results(folder, tp):
+    """只比较同一个稀疏模型的布局，拒绝把 32B 稠密结果合并到本节。"""
+    ep = read(folder / "quant_ep.json")
+    ep_base = read(folder / "float_ep.json")
+    if (tp["config"]["model_type"] != "qwen3_moe" or tp["tp"] != 2 or
+            tp["expert_layout"] != "tp" or ep["expert_layout"] != "ep"):
+        raise ValueError("缺少配对的稀疏模型 TP=2、EP=2 日志")
+    for field in ("config", "prompt_sha256", "output_tokens", "repeats", "tp", "hardware",
+                  "backend", "softcap", "prefill_chunk", "mode", "calibration", "native",
+                  "weights_bytes", "origin_name", "origin_bytes", "torch", "cuda",
+                  "warmup", "residual_dtype", "group_size"):
+        if tp[field] != ep[field]:
+            raise ValueError(f"两种布局的 {field} 不一致")
+    pair = compare(ep_base, ep)
+    a, pa = metrics(tp)
+    b, pb = metrics(ep)
+    check = read(folder / "moe_check.json")
+    if not check.get("passed") or not check["routing_equal"] or not check["packed_equal"]:
+        raise ValueError("小模型的布局检查缺失或未通过")
+    if check["layouts"]["tp"]["down_k"] != 384 or check["layouts"]["ep"]["down_k"] != 768:
+        raise ValueError("验收布局没有覆盖 K=384 和 K=768")
+    evidence = read(folder / "weights" / "expert-coverage.json")
+    cfg = tp["config"]
+    rows = math.prod(tp["calibration"]["shape"])
+    expected = {str(i) for i in range(cfg["num_experts"])}
+    for layer in range(cfg["num_hidden_layers"]):
+        experts = evidence[str(layer)]["experts"]
+        if set(experts) != expected or any(e["statistics_rows"] != rows or
+                                          e["down_statistics_rows"] != rows
+                                          for e in experts.values()):
+            raise ValueError(f"第 {layer} 层专家校准覆盖不足")
+    lines = ["", "## MoE 权重布局对照", "",
+             f"已检查 {cfg['num_hidden_layers']} 层，每层 {len(expected)} 个专家。"
+             f"每个专家的门控输入与 down 投影均覆盖 {rows} 行统计。",
+             f"独立布局用例的最大绝对误差为 {check['max_abs']}。"
+             "该误差来自小型随机对照，不衡量 30B 模型的任务精度。", "",
+             "| 量化布局 | 本地 down 宽度 | 吞吐中位数 tok/s | 各 rank 显存峰值 GiB |",
+             "|---|---:|---:|---|"]
+    for label, width, rates, peaks in [("TP=2", 384, a, pa), ("EP=2", 768, b, pb)]:
+        line = " / ".join(f"{v:.3f}" for v in peaks)
+        lines.append(f"| {label} | {width} | {statistics.median(rates):.3f} | {line} |")
+    same = all(x["ranks"][0]["output_hash"] == y["ranks"][0]["output_hash"]
+               for x, y in zip(tp["trials"], ep["trials"]))
+    lines += ["", f"两种布局输出 token 摘要是否逐轮相同：{same}。",
+              "", "## EP 布局下的浮点和量化对照", ""]
+    return lines + [s.replace("## 原始吞吐", "### EP 原始吞吐") for s in pair[2:]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     folder = parser.parse_args().directory
-    result = compare(read(folder / "float.json"), read(folder / "quant.json"))
+    trial = read(folder / "quant.json")
+    result = compare(read(folder / "float.json"), trial)
+    if trial.get("config", {}).get("model_type") == "qwen3_moe" and (folder / "quant_ep.json").exists():
+        result += moe_results(folder, trial)
     result += checks(folder)
     target = folder / "report.md"
     target.write_text("\n".join(result) + "\n", encoding="utf-8")

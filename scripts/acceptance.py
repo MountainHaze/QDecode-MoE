@@ -1,4 +1,4 @@
-"""两个硬件档位的完整验收入口。环境不符时在创建报告目录前终止。"""
+"""不同硬件档位的完整验收入口。环境不符时在创建报告目录前终止。"""
 
 import argparse
 import json
@@ -44,10 +44,15 @@ def preflight(profile, model):
     src = Weights(model)
     if src.mode != "float":
         raise ValueError("请指定浮点模型目录")
+    requested_moe = profile["model_shape"].get("model_type") == "qwen3_moe"
+    if src.cfg.is_moe != requested_moe:
+        raise ValueError("模型与验收档位不匹配，MoE 请使用 h200x2-moe")
     src.cfg.check(profile["tp"])
+    if requested_moe:
+        src.cfg.check(profile["tp"], "ep")
     for field, value in profile["model_shape"].items():
         if getattr(src.cfg, field) != value:
-            raise ValueError(f"模型 {field} 与 32B 规格不符")
+            raise ValueError(f"模型 {field} 与目标硬件档位的模型规格不符")
     if profile["tp"] == 1 and src.nbytes > torch.cuda.get_device_properties(0).total_memory * 0.72:
         raise ValueError("单卡对照需同时容纳浮点基线和缓存，请改用较小的 Qwen2.5 模型")
     return {"hardware": cards, "torch": str(torch.__version__), "cuda": torch.version.cuda,
@@ -57,7 +62,7 @@ def preflight(profile, model):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--profile", choices=["rtx5060", "h200x2"], required=True)
+    p.add_argument("--profile", choices=["rtx5060", "h200x2", "h200x2-moe"], required=True)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--text", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -88,7 +93,11 @@ def main():
     launch = ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node", 2] if profile["tp"] > 1 else []
     step("build", "-m", "qdecode", "build")
     step("sanitize", "-m", "scripts.sanitize", "--tool", "all", "--out", out / "cuda")
-    if launch:
+    moe = a.profile == "h200x2-moe"
+    if moe:
+        step("moe-check", *launch, "-m", "scripts.check_moe", "--device", "cuda",
+             "--out", out / "moe_check.json")
+    elif launch:
         step("tp", *launch, "-m", "scripts.check_tp", "--device", "cuda", "--out", out / "tp_check.json")
     packed = out / "weights"
     step("quantize", "-m", "qdecode", "quantize", "--model", model, "--out", packed,
@@ -98,10 +107,13 @@ def main():
               "--chunk", profile["prefill_chunk"]]
     if a.chat:
         common.append("--chat")
-    for label, path, extra in (("float", model, []), ("quant", packed, ["--native"])):
-        # 单独的进程组避免前一次运行的模型或缓存污染下一组峰值显存。
-        step(label, *launch, "-m", "qdecode", "bench", "--model", path, *common, *extra,
-             "--warmup", profile["warmup"], "--repeats", profile["repeats"], "--out", out / (label + ".json"))
+    # 对稀疏模型使用同一份存档分两种布局对照。每一组都从新进程开始。
+    for layout in (("tp", "ep") if moe else ("tp",)):
+        for label, path, extra in (("float", model, []), ("quant", packed, ["--native"])):
+            stem = label if layout == "tp" else label + "_ep"
+            step(stem, *launch, "-m", "qdecode", "bench", "--model", path, *common, *extra,
+                 "--expert-layout", layout, "--warmup", profile["warmup"],
+                 "--repeats", profile["repeats"], "--out", out / (stem + ".json"))
     step("chinese", *launch, "-m", "qdecode", "generate", "--model", packed, *common, "--native")
     step("summary", "-m", "scripts.report", out)
     print(f"报告位于 {out / 'report.md'}。请核对 chinese.log 的回答质量。")
