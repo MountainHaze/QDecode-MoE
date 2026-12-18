@@ -1,11 +1,14 @@
-# QDecode Runtime
+# QDecode Runtime · 大模型量化推理与 MoE 优化
 
-用 PyTorch C++/CUDA Extension 实现的 Qwen2 / Qwen2.5 量化推理项目。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。原生 CUDA 算子面向 W4A16 小批量解码，长序列预填充保留 PyTorch 参考实现。
+QDecode 通过 PyTorch C++/CUDA Extension 实现 W4A16 解码，支持 Qwen3-Coder-30B-A3B 稀疏推理和 Qwen2.5-Coder-32B 稠密基准。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。原生 CUDA 算子面向 W4A16 小批量解码，长序列预填充保留 PyTorch 参考实现。
 
 **验证状态**　当前版本包含算子对照、双卡测试和基准采集脚本。目标 GPU 的测试结果尚未采集。
 
 | 入口 | 适用范围 |
 |---|---|
+| [Qwen3-Coder-30B-A3B](configs/h200x2-moe.json) | 48 层、每层 128 个专家、Top-8 路由、BF16 和 W4A16 混合精度、TP 与 EP 对照 |
+| [全专家校准](docs/moe-calibration.md) | 每个专家都用全样本统计，验证 gate/up 与 down 两类覆盖计数 |
+| [专家布局](docs/moe-layout.md) | 下投影 K=384 和 768，校验 INT4 打包复原与稀疏输出 |
 | [RTX 5060 配置](configs/rtx5060.json) | 单卡 SM120。使用较小的 Qwen2.5 模型验证构建、生成和量化流程 |
 | [双 H200 配置](configs/h200x2.json) | Linux、CUDA 13.0、SM90、NCCL。目标为 Qwen2.5-Coder-32B，TP=2 |
 | [CUDA 说明](docs/cuda.md) | 包格式、尾部分组、当前流、10 组对照及四种 Sanitizer |
@@ -21,6 +24,12 @@
 - **C++**　[算子绑定](qdecode/csrc/binding.cpp)通过 `TORCH_LIBRARY` 定义算子，注册 CUDA 实现，检查张量形状、类型和设备，并在输入设备的当前 CUDA 流上启动内核。
 - **CUDA C++**　[GEMV 内核](qdecode/csrc/gemv.cu)在同一内核中解包 INT4 权重、反量化并执行矩阵向量乘法，使用 FP32 累加和 warp 内归约。
 
+## 技术笔记
+
+- [32B 量化基准](reports/01-性能基准与指标口径.md)和 [CUDA GEMV 越界复盘](reports/02-CUDA越界复盘.md)
+- [MoE 全专家校准](reports/03-MoE量化与校准.md)和 [双卡并行与注意力](reports/04-双卡并行与注意力.md)
+- [常见问题与调试](reports/05-踩坑与Bug清单.md)和 [复现与验收手册](reports/06-复现与验收手册.md)
+
 ## 安装
 
 建议在 Linux 独立 Python 环境中使用。先按目标 GPU 安装带 CUDA 的 PyTorch、匹配的 CUDA Toolkit、宿主 C++ 编译器和 Compute Sanitizer。安装 PyTorch wheel 后仍需可用的 nvcc。双 H200 的验收入口要求 cu130 和 CUDA Toolkit 13.0，RTX 5060 要求编译器支持 compute_120。以下命令均从本仓库的根目录执行。
@@ -32,9 +41,33 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
 python -m pip install -e ".[dev]"
 ```
 
-模型目录需包含 config.json、本地 tokenizer、原始浮点 model.safetensors 或分片索引和对应权重。只支持稠密 Qwen2 架构，未实现滑动窗口或缩放 RoPE。项目不携带模型、密钥或训练语料，不会自动拉取模型。若选择外部 FlashAttention，请另行安装与硬件及 PyTorch 匹配的版本。
+模型目录需包含 config.json、本地 tokenizer、原始浮点 model.safetensors 或分片索引和对应权重。支持稠密 Qwen2 和每层均为稀疏 FFN 的 Qwen3 MoE，未实现滑动窗口或缩放 RoPE。项目不携带模型、密钥或训练语料，不会自动拉取模型。若选择外部 FlashAttention，请另行安装与硬件及 PyTorch 匹配的版本。
 
-## 一次完整的双卡验收
+## Qwen3-Coder-30B-A3B · 双 H200
+
+这里以官方 Instruct 权重为例。使用单独存放的原始 BF16 safetensors 和独立专家键名。模型投影宽度为 32 × 128 = 4096，残差宽度为 2048。注意力和专家投影按组量化为 INT4，路由器、归一化、嵌入和输出头保留 BF16。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+export QDECODE_MODEL=/models/Qwen3-Coder-30B-A3B-Instruct
+python -m scripts.make_proxy --model "$QDECODE_MODEL" --out artifacts/moe-proxy.txt
+python -m scripts.acceptance --profile h200x2-moe --model "$QDECODE_MODEL" \
+  --text artifacts/moe-proxy.txt --chat --out artifacts/moe-run01
+```
+
+全模型验收包含单进程逐层校准、布局小用例、以相同输入分别测量 BF16 和 W4A16 下的 TP=2 和 EP=2。`weights/expert-coverage.json` 按层、按专家保存覆盖计数。完整配置有 6144 条专家记录。报告分开列出两种布局及其精度对照。
+
+仅需检查专家分片和打包时，下面的独立用例使用小型随机权重。它不加载 30B 模型。
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m scripts.check_moe --device cuda --out artifacts/moe_check.json
+torchrun --standalone --nproc-per-node=2 -m qdecode generate --model artifacts/moe-run01/weights \
+  --expert-layout ep --native --chat --interactive
+```
+
+第二条命令需要先导出权重。将 `--expert-layout ep` 改成 `--expert-layout tp` 即可切换专家布局。两种布局下注意力均按头切分。全专家校准的成本显著高于仅观察命中专家，建议先用小规模配置验证存档路径。
+
+## Qwen2.5-Coder-32B · 稠密模型双卡验收
 
 替换下方模型路径。也可跳过代理文本生成，直接用自备 UTF-8 校准语料。使用新的输出目录，确保可容纳量化权重和日志。
 
@@ -64,7 +97,8 @@ python -m scripts.acceptance --profile rtx5060 --model "$QDECODE_MODEL" \
 
 ```bash
 python -m pytest -q tests/test_attention.py tests/test_model.py tests/test_quant.py tests/test_checkpoint.py tests/test_report.py
-python -m pytest -q tests/test_cuda_ext.py
+python -m pytest -q tests/test_moe*.py
+python -m pytest -q tests/test_cuda_ext.py tests/test_bf16_cuda.py
 python -m scripts.sanitize --tool all --out artifacts/sanitizer
 torchrun --standalone --nproc-per-node=2 -m scripts.check_tp --device cuda --out artifacts/tp_check.json
 ```
