@@ -45,4 +45,3 @@ python -m qdecode quantize --model ./models/Qwen3-Coder-30B-A3B-Instruct --text 
 路由器、输入及注意力后归一化、Q/K 归一化保留 BF16。量化投影的 `packed` 为 INT32，`zeros` 为 UINT8，`scales` 与 `input_scale` 为 BF16。
 
 静态测试用例见 [test_moe_calibration.py](../tests/test_moe_calibration.py)。其中构造一个只命中专家 0 的微型模型，直接检查未命中专家的 gate、up、down 统计量和代表行，并对照真实路由的输出。
-

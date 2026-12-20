@@ -151,4 +151,3 @@ def test_failed_forward_removes_calibration_hooks(monkeypatch):
         )
     for module in (block.self_attn.q_proj, block.self_attn.o_proj, block.mlp):
         assert not module._forward_pre_hooks
-

@@ -180,4 +180,3 @@ def quantize_moe_layer(
         "experts": counts,
     }
     return state, metadata
-
