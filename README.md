@@ -1,28 +1,37 @@
 # QDecode Runtime · 大模型量化推理与 MoE 优化
 
-QDecode 通过 PyTorch C++/CUDA Extension 实现 W4A16 解码，支持 Qwen3-Coder-30B-A3B 稀疏推理和 Qwen2.5-Coder-32B 稠密基准。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。原生 CUDA 算子面向 W4A16 小批量解码，长序列预填充保留 PyTorch 参考实现。
+QDecode 通过 PyTorch C++/CUDA Extension 实现 W4A16 推理，支持 Qwen3-Coder-30B-A3B 稀疏推理和 Qwen2.5-Coder-32B 稠密基准。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。W4A16 投影可按本卡输入形状选择 GEMV、Tensor Core GEMM 或 PyTorch 参考实现。
 
 **验证状态**　当前版本包含算子对照、双卡测试和基准采集脚本。目标 GPU 的测试结果尚未采集。
 
 | 入口 | 适用范围 |
 |---|---|
+| [Docker 与 Compose 部署](docs/deployment.md) | 单卡 RTX 5060、双 H200 稠密模型与双 H200 MoE 共用开发镜像 |
+| [W4A16 分派与调优](docs/w4-dispatch.md) | 按形状离线选核，推理时查表，支持手动指定路径 |
+| [CUDA Graph](docs/cuda-graph.md) | `--qkv-graph` 为单 token 解码重放每层 Q/K/V 投影，也可单独捕获 W4 投影 |
 | [Qwen3-Coder-30B-A3B](configs/h200x2-moe.json) | 48 层、每层 128 个专家、Top-8 路由、BF16 和 W4A16 混合精度、TP 与 EP 对照 |
 | [全专家校准](docs/moe-calibration.md) | 每个专家都用全样本统计，验证 gate/up 与 down 两类覆盖计数 |
 | [专家布局](docs/moe-layout.md) | 下投影 K=384 和 768，校验 INT4 打包复原与稀疏输出 |
 | [RTX 5060 配置](configs/rtx5060.json) | 单卡 SM120。使用较小的 Qwen2.5 模型验证构建、生成和量化流程 |
 | [双 H200 配置](configs/h200x2.json) | Linux、CUDA 13.0、SM90、NCCL。目标为 Qwen2.5-Coder-32B，TP=2 |
-| [CUDA 说明](docs/cuda.md) | 包格式、尾部分组、当前流、10 组对照及四种 Sanitizer |
+| [CUDA 说明](docs/cuda.md) | 打包格式、尾部分组、当前流、GEMV 的 10 组数值对照及四种 Sanitizer |
 | [量化设计](docs/quantization.md) | W4A16 激活感知校准、W8A8 SmoothQuant、E4M3 FP8 |
 | [注意力](docs/attention.md) | GQA、缓存偏移、softcap、掩码、SDPA 及 FlashAttention 2/4 |
 | [并行检查](docs/tp-check.md) | 以同一份权重比较 TP=1 和 TP=2，校验跨卡 token |
 | [逐步运行](docs/commands.md) | 独立构建、校准、中文交互、基准、错误定位 |
 | [参考资料](docs/references.md) | 官方接口、算法来源和格式差异 |
 
-## W4A16 解码路径
+## Docker 快速入口
 
-- **Python**　[扩展加载器](qdecode/cuda_ext.py)通过 `torch.utils.cpp_extension.load` 编译两个源文件，使用 `torch.ops.qdecode_native.gemv` 调用原生算子。
+按[部署指南](docs/deployment.md)配置挂载目录并构建镜像。Compose 提供 `rtx5060`（单卡小模型）、`h200x2`（双卡稠密模型）、`h200x2-moe`（双卡 MoE）三个服务。`docker compose run --rm rtx5060` 默认只显示命令行帮助。完整验收需显式指定 `python docker/verify.py`，例如 `docker compose run --rm rtx5060 python docker/verify.py`，会占用 GPU 并写入权重和日志。
+
+## W4A16 投影路径
+
+启用 `--native` 后，`auto` 优先查找匹配本卡投影的调优记录。未命中时，1–8 行走 GEMV，超过 8 行在 SM80 及以上走 WMMA GEMM，较早架构回退到 PyTorch。MoE 中行数指单个专家收到的 token 数。`--w4-kernel legacy` 保留原来的 1–8 行 GEMV、其余行 PyTorch 策略。默认阈值尚未在目标卡上测量。
+
+- **Python**　[扩展加载器](qdecode/cuda_ext.py)通过 `torch.utils.cpp_extension.load` 编译绑定和两个 CUDA 源文件。[投影层](qdecode/quant.py)按[分派策略](qdecode/dispatch.py)调用 `torch.ops.qdecode_native.gemv`、`torch.ops.qdecode_native.gemm` 或 PyTorch 参考路径。
 - **C++**　[算子绑定](qdecode/csrc/binding.cpp)通过 `TORCH_LIBRARY` 定义算子，注册 CUDA 实现，检查张量形状、类型和设备，并在输入设备的当前 CUDA 流上启动内核。
-- **CUDA C++**　[GEMV 内核](qdecode/csrc/gemv.cu)在同一内核中解包 INT4 权重、反量化并执行矩阵向量乘法，使用 FP32 累加和 warp 内归约。
+- **CUDA C++**　[GEMV 内核](qdecode/csrc/gemv.cu)在寄存器中解包权重并用 warp 归约。[GEMM 内核](qdecode/csrc/gemm.cu)在共享内存中复用激活和反量化权重，使用 WMMA 做矩阵乘法。两者均以 FP32 累加。
 
 ## 技术笔记
 
@@ -110,5 +119,5 @@ CPU 部分用小型随机模型。启用额外对照时，`QDECODE_TEST_HF=1` �
 1. [校准](qdecode/calibrate.py) 使用前向钩子采样，按层释放权重，保存分片索引和 token 摘要。
 2. [量化](qdecode/quant.py) 依据校准误差选择输入缩放，导出 INT4、INT8 或 FP8 存储。
 3. [加载](qdecode/weights.py) 按 rank 切片。[模型](qdecode/model.py) 串起 RoPE、GQA、SwiGLU 和 KV 缓存。
-4. [原生解码](qdecode/csrc/gemv.cu) 在寄存器中解包，[C++ 绑定](qdecode/csrc/binding.cpp) 负责形状校验和 CUDA 流选择。
+4. [C++ 绑定](qdecode/csrc/binding.cpp) 负责 GEMV 和 GEMM 的形状校验和 CUDA 流选择。[投影图](qdecode/cuda_graph.py) 管理固定形状的输入和图重放。
 5. [生成和计时](qdecode/generation.py) 共用同一条生成路径。[报告](scripts/report.py) 读取每轮原始记录重新计算指标。

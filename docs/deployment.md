@@ -114,6 +114,12 @@ docker compose run --rm h200x2-moe \
 
 输入 `/quit` 结束交互。移除容器不会删除宿主目录中的日志和权重。
 
+### 按需开启 W4 优化
+
+`generate` 和 `bench` 在指定 `--native` 后默认按每次投影的实际形状选择 GEMV 或 GEMM。指定 `--w4-kernel legacy` 可以恢复旧策略。要应用[离线调优表](w4-dispatch.md)，将 JSON 放入宿主的结果目录，传入容器路径 `--w4-table /artifacts/h200-w4.json`。单 token 解码还可显式添加 [`--qkv-graph`](cuda-graph.md)。
+
+`python docker/verify.py` 同样接受 `--w4-kernel`、`--w4-table` 和 `--qkv-graph`，只传给量化模型的基准和生成命令。提供的调优表会复制到本次 `results/w4_table.json`。构建镜像和执行推理均不会启动离线调优。
+
 ## 4　故障定位
 
 | 现象 | 优先排查 |

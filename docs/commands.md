@@ -53,6 +53,8 @@ torchrun --standalone --nproc-per-node=2 -m qdecode generate \
 
 单卡将 `torchrun --standalone --nproc-per-node=2` 换成 `python`。W8A8、FP8 或浮点模型都要省略 `--native`。`--backend auto` 默认使用 SDPA。使用 `--softcap 30` 时自动改走显式 PyTorch 路径。
 
+W4A16 的 `generate` 和 `bench` 支持 `--native --w4-kernel auto`，可指定 `--w4-table` 加载[离线选核表](w4-dispatch.md)，或加 `--qkv-graph` 启用[单 token 投影图](cuda-graph.md)。容器内的模型与结果路径见[部署指南](deployment.md)。
+
 ## 逐项验收
 
 ```bash
