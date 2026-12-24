@@ -2,7 +2,7 @@
 
 QDecode 通过 PyTorch C++/CUDA Extension 实现 W4A16 推理，支持 Qwen3-Coder-30B-A3B 稀疏推理和 Qwen2.5-Coder-32B 稠密基准。运行时直接读取本地 safetensors，逐层校准和导出，按张量并行分片加载。W4A16 投影可按本卡输入形状选择 GEMV、Tensor Core GEMM 或 PyTorch 参考实现。
 
-**验证状态**　当前版本包含算子对照、双卡测试和基准采集脚本。目标 GPU 的测试结果尚未采集。
+**验证状态**　当前版本包含算子对照、双卡测试和基准采集脚本。
 
 | 入口 | 适用范围 |
 |---|---|
