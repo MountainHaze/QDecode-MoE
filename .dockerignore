@@ -1,0 +1,22 @@
+# 仅发送镜像所需的文件。不要将模型、日志、.env 和 Git 历史交给构建器。
+**
+!Dockerfile
+!pyproject.toml
+!configs/
+configs/**
+!configs/*.json
+!docker/
+docker/**
+!docker/*.py
+!qdecode/
+qdecode/**
+!qdecode/*.py
+!qdecode/csrc/
+qdecode/csrc/**
+!qdecode/csrc/*.cpp
+!qdecode/csrc/*.cu
+!qdecode/csrc/*.h
+!qdecode/csrc/*.cuh
+!scripts/
+scripts/**
+!scripts/*.py

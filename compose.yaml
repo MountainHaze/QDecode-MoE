@@ -1,0 +1,85 @@
+# 三个档位共用同一开发镜像。按服务名运行其中一个，避免多个作业争用同一对卡。
+x-runner: &runner
+  image: qdecode:dev-cu130
+  build:
+    context: .
+    dockerfile: Dockerfile
+  pull_policy: never
+  init: true
+  user: "${QDECODE_UID:-1000}:${QDECODE_GID:-1000}"
+  working_dir: /opt/qdecode
+  shm_size: "${QDECODE_SHM_SIZE:-8gb}"
+  volumes:
+    - type: bind
+      source: "${QDECODE_MODELS_DIR:-./models}"
+      target: /models
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: "${QDECODE_CALIBRATION_DIR:-./models/calibration}"
+      target: /calibration
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: "${QDECODE_ARTIFACTS_DIR:-./artifacts}"
+      target: /artifacts
+      bind: {create_host_path: false}
+    - type: bind
+      source: "${QDECODE_CACHE_DIR:-./.cache/docker}"
+      target: /cache
+      bind: {create_host_path: false}
+  # 默认仅显示帮助。生成、量化、调优和验收都需要显式指定命令。
+  command: ["python", "-m", "qdecode", "--help"]
+
+x-env: &env
+  MAX_JOBS: "${QDECODE_MAX_JOBS:-2}"
+  QDECODE_CALIBRATION_FILE: "${QDECODE_CALIBRATION_FILE:-}"
+  QDECODE_RUN_ID: "${QDECODE_RUN_ID:-}"
+
+x-h200: &h200
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          device_ids: ["${QDECODE_H200_GPU0:-0}", "${QDECODE_H200_GPU1:-1}"]
+          capabilities: [gpu]
+
+services:
+  rtx5060:
+    <<: *runner
+    profiles: [rtx5060]
+    environment:
+      <<: *env
+      QDECODE_PROFILE: rtx5060
+      QDECODE_MODEL: "/models/${QDECODE_SMALL_MODEL:-Qwen2.5-Coder-0.5B}"
+      TORCH_CUDA_ARCH_LIST: "12.0"
+      TORCH_EXTENSIONS_DIR: /cache/torch291-cu130/sm120
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${QDECODE_5060_GPU:-0}"]
+              capabilities: [gpu]
+
+  h200x2:
+    <<: *runner
+    profiles: [h200x2]
+    environment:
+      <<: *env
+      QDECODE_PROFILE: h200x2
+      QDECODE_MODEL: "/models/${QDECODE_DENSE_MODEL:-Qwen2.5-Coder-32B}"
+      TORCH_CUDA_ARCH_LIST: "9.0"
+      TORCH_EXTENSIONS_DIR: /cache/torch291-cu130/sm90-dense
+    deploy: *h200
+
+  h200x2-moe:
+    <<: *runner
+    profiles: [h200x2-moe]
+    environment:
+      <<: *env
+      QDECODE_PROFILE: h200x2-moe
+      QDECODE_MODEL: "/models/${QDECODE_MOE_MODEL:-Qwen3-Coder-30B-A3B-Instruct}"
+      TORCH_CUDA_ARCH_LIST: "9.0"
+      TORCH_EXTENSIONS_DIR: /cache/torch291-cu130/sm90-moe
+    deploy: *h200
