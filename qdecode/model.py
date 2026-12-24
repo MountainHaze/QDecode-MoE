@@ -77,6 +77,7 @@ class SelfAttention(nn.Module):
         self.q_proj = nn.Linear(h, self.q_heads * self.dim, bias=cfg.attention_bias)
         self.k_proj = nn.Linear(h, self.kv_heads * self.dim, bias=cfg.attention_bias)
         self.v_proj = nn.Linear(h, self.kv_heads * self.dim, bias=cfg.attention_bias)
+        self.qkv_graph = None
         self.o_proj = nn.Linear(self.q_heads * self.dim, h, bias=False)
         # Qwen3-MoE 每个头单独求均方根，缩放参数在同类头间共享。
         self.q_norm = RMSNorm(cfg, self.dim) if cfg.is_moe else nn.Identity()
@@ -88,9 +89,13 @@ class SelfAttention(nn.Module):
         def heads(t, n):
             return t.view(batch, length, n, self.dim).transpose(1, 2)
 
-        q = rotate(self.q_norm(heads(self.q_proj(hidden), self.q_heads)), table)
-        k = rotate(self.k_norm(heads(self.k_proj(hidden), self.kv_heads)), table)
-        v = heads(self.v_proj(hidden), self.kv_heads)
+        if self.qkv_graph is not None and batch == 1 and length == 1:
+            q, k, v = self.qkv_graph(hidden, layers=(self.q_proj, self.k_proj, self.v_proj))
+        else:
+            q, k, v = self.q_proj(hidden), self.k_proj(hidden), self.v_proj(hidden)
+        q = rotate(self.q_norm(heads(q, self.q_heads)), table)
+        k = rotate(self.k_norm(heads(k, self.kv_heads)), table)
+        v = heads(v, self.kv_heads)
         if cache is not None:
             k, v = cache.append(layer, k, v)
         y = attention(q, k, v, backend=backend, softcap=softcap)

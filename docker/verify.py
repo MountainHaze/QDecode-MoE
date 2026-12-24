@@ -57,6 +57,7 @@ if __name__ == "__main__":
     parser.add_argument("--w4-kernel", choices=("auto", "legacy", "gemv", "gemm", "torch"),
                         default="auto", help="选择量化投影策略")
     parser.add_argument("--w4-table", type=Path, help="容器内的调优表路径")
+    parser.add_argument("--qkv-graph", action="store_true", help="量化模型启用单 token Q/K/V 图")
     args = parser.parse_args()
     if args.w4_table is not None:
         if args.w4_kernel != "auto" or not args.w4_table.is_file():
@@ -68,6 +69,8 @@ if __name__ == "__main__":
         os.getenv("QDECODE_CALIBRATION_FILE", ""), os.getenv("QDECODE_RUN_ID", ""),
     )
     command.extend(["--w4-kernel", args.w4_kernel])
+    if args.qkv_graph:
+        command.append("--qkv-graph")
     if args.w4_table is not None:
         command.extend(["--w4-table", str(args.w4_table)])
     os.execv(sys.executable, command)

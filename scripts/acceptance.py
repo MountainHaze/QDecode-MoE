@@ -72,6 +72,7 @@ def main():
     p.add_argument("--chat", action="store_true")
     p.add_argument("--w4-kernel", choices=MODES, default="auto")
     p.add_argument("--w4-table", type=Path, help="量化投影使用的本机离线调优表")
+    p.add_argument("--qkv-graph", action="store_true", help="量化模型启用单 token Q/K/V 图")
     a = p.parse_args()
     if a.w4_table is not None and a.w4_kernel != "auto":
         p.error("--w4-table 只能搭配 --w4-kernel auto")
@@ -87,6 +88,9 @@ def main():
     env["PYTHONUTF8"] = "1"
     meta = preflight(profile, model)
     native = ["--native", "--w4-kernel", a.w4_kernel]
+    if a.qkv_graph:
+        native.append("--qkv-graph")
+    meta["qkv_graph"] = a.qkv_graph
     if a.w4_table is not None:
         # 在长时间量化之前核对调优表，保留一份副本供多进程和后续复查使用。
         table = a.w4_table.resolve()

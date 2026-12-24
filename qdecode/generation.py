@@ -88,6 +88,9 @@ def benchmark(model, source, ids, *, count=64, repeats=3, warmup=1, prefill_chun
         "arch_list": os.getenv("TORCH_CUDA_ARCH_LIST", "auto"), "tp": tp.size,
         "mode": source.mode, "config": asdict(model.cfg), "native": native,
         "w4_dispatch": model.w4_dispatch.describe() if getattr(model, "w4_dispatch", None) else None,
+        "qkv_graph_layers": sum(
+            layer.self_attn.qkv_graph is not None for layer in model.layers
+        ),
         "expert_layout": model.expert_layout if model.cfg.is_moe else "dense",
         "residual_dtype": str(model.embed_tokens.weight.dtype), "group_size": source.meta.get("group_size"),
         "backend": model.backend, "softcap": model.softcap, "prefill_chunk": prefill_chunk,

@@ -61,6 +61,7 @@ def compare(base, trial):
         f"模型目录为 {base['origin_name']}。注意力后端为 {base['backend']}。",
         f"W4 调度策略为 {policy.get('mode', 'legacy' if trial['native'] else 'torch')}，"
         f"调优表包含 {policy.get('entries', 0)} 种形状。",
+        f"量化模型中启用单 token Q/K/V 图的层数为 {trial.get('qkv_graph_layers', 0)}。",
         f"专家布局为 {base.get('expert_layout', 'dense')}，残差精度为 {base.get('residual_dtype', '未记录')}。",
         f"输入 {base['prompt_tokens']} 个 token，每次固定输出 {base['output_tokens']} 个 token，"
         f"预热 {base['warmup']} 次，正式测量 {base['repeats']} 次。",
@@ -121,6 +122,8 @@ def moe_results(folder, tp):
         raise ValueError("缺少配对的稀疏模型 TP=2、EP=2 日志")
     if tp.get("w4_dispatch") != ep.get("w4_dispatch"):
         raise ValueError("TP 与 EP 对照必须使用相同的 W4 策略和调优表")
+    if tp.get("qkv_graph_layers", 0) != ep.get("qkv_graph_layers", 0):
+        raise ValueError("TP 与 EP 对照需要相同的 Q/K/V 图设置")
     for field in ("config", "prompt_sha256", "output_tokens", "repeats", "tp", "hardware",
                   "backend", "softcap", "prefill_chunk", "mode", "calibration", "native",
                   "weights_bytes", "origin_name", "origin_bytes", "torch", "cuda",

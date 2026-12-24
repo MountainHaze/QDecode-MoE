@@ -42,6 +42,8 @@ def _parser():
         p.add_argument("--w4-kernel", choices=MODES, default="auto",
                        help="自动选核、旧版阈值策略或指定单一实现，需配合 --native")
         p.add_argument("--w4-table", type=Path, help="scripts.tune_w4 生成的本机离线调优表")
+        p.add_argument("--qkv-graph", action="store_true",
+                       help="为每层单 token 的 W4 Q/K/V 投影捕获 CUDA Graph，需配合 --native")
         p.add_argument("--softcap", type=float)
         p.add_argument("--expert-layout", choices=("tp", "ep"), default="tp",
                        help="MoE 专家按中间维或专家编号切分，注意力始终使用 TP")
@@ -110,17 +112,22 @@ def main(argv=None):
         return
     if a.cmd == "bench" and a.out.exists():
         parser.error("基准日志已存在，请指定新的 --out")
+    if a.qkv_graph and not a.native:
+        parser.error("--qkv-graph 需要 --native 和 CUDA 上的 W4A16 模型")
     with session(a.device) as (tp, device):
         model, source = load_model(a.model, device, tp, backend=a.backend,
                                    softcap=a.softcap, native=a.native, expert_layout=a.expert_layout,
                                    w4_kernel=a.w4_kernel, w4_table=a.w4_table)
         if a.native and tp.size > 1:
-            policies = tp.gather(model.w4_dispatch.describe())
+            policies = tp.gather((model.w4_dispatch.describe(), a.qkv_graph))
             if any(item != policies[0] for item in policies[1:]):
                 raise ValueError("各 rank 的 W4 调度策略或调优表不一致")
         if a.native and a.w4_kernel != "torch":
             from .cuda_ext import load_extension
             load_extension()
+        if a.qkv_graph:
+            from .cuda_graph import capture_qkv
+            capture_qkv(model)
         if a.cmd == "bench":
             ids = _ids(tok, a.prompt, a.chat, device)
             result = benchmark(model, source, ids, count=a.tokens, repeats=a.repeats,
