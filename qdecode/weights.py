@@ -135,12 +135,19 @@ class Weights:
 
 @torch.no_grad()
 def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, native=False,
-               expert_layout="tp"):
+               expert_layout="tp", w4_kernel="auto", w4_table=None):
+    from .dispatch import W4Dispatch
+
     source = Weights(folder)
     cfg = source.cfg
     device = torch.device(device)
+    if not native and (w4_kernel != "auto" or w4_table is not None):
+        raise ValueError("指定 W4 内核或离线调优表时需要 --native")
+    if w4_table is not None and w4_kernel != "auto":
+        raise ValueError("--w4-table 只能用于 --w4-kernel auto")
     if native and (source.mode != "w4a16" or device.type != "cuda"):
         raise ValueError("--native 仅适用于 CUDA 上的 W4A16 权重")
+    dispatch = W4Dispatch.from_file(w4_table, device) if w4_table else W4Dispatch(w4_kernel)
     cfg.check(tp.size, expert_layout)
     if source.mode == "float":
         dtype = torch.bfloat16 if cfg.is_moe else (
@@ -155,6 +162,7 @@ def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, n
             raise ValueError("Qwen3 MoE 的存档必须使用 W4A16 和 BF16 残差路径")
     with torch.device("meta"):
         model = Decoder(cfg, tp, backend, softcap, expert_layout=expert_layout)
+    model.w4_dispatch = dispatch if native else None
 
     def param(key):
         return torch.nn.Parameter(source.read(key, device, dtype), requires_grad=False)
@@ -191,6 +199,8 @@ def load_model(folder, device, tp=Parallel(), *, backend="auto", softcap=None, n
                 full_expert = expert_layout == "ep" and name.startswith("mlp.experts.")
                 shard = Parallel() if full_expert else tp
                 module = source.linear(i, name, shard, device, dtype, native)
+                if native:
+                    module.dispatch = dispatch
                 if (module.in_features, module.out_features) != (ref.in_features, ref.out_features):
                     raise ValueError(f"第 {i} 层 {name} 分片形状错误")
                 setattr(target, attr, module)

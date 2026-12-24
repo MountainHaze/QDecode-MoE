@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from .dispatch import MODES
 from .generation import benchmark, generate
 from .parallel import session
 from .weights import load_model
@@ -37,7 +38,10 @@ def _parser():
                            help="MoE 全专家统计每次处理的行数，不改变总覆盖量")
             p.add_argument("--group-size", type=int, default=128)
             continue
-        p.add_argument("--native", action="store_true", help="在小批解码时启用 W4A16 CUDA 扩展")
+        p.add_argument("--native", action="store_true", help="启用 W4A16 GEMV/GEMM 调度")
+        p.add_argument("--w4-kernel", choices=MODES, default="auto",
+                       help="自动选核、旧版阈值策略或指定单一实现，需配合 --native")
+        p.add_argument("--w4-table", type=Path, help="scripts.tune_w4 生成的本机离线调优表")
         p.add_argument("--softcap", type=float)
         p.add_argument("--expert-layout", choices=("tp", "ep"), default="tp",
                        help="MoE 专家按中间维或专家编号切分，注意力始终使用 TP")
@@ -108,8 +112,13 @@ def main(argv=None):
         parser.error("基准日志已存在，请指定新的 --out")
     with session(a.device) as (tp, device):
         model, source = load_model(a.model, device, tp, backend=a.backend,
-                                   softcap=a.softcap, native=a.native, expert_layout=a.expert_layout)
-        if a.native:
+                                   softcap=a.softcap, native=a.native, expert_layout=a.expert_layout,
+                                   w4_kernel=a.w4_kernel, w4_table=a.w4_table)
+        if a.native and tp.size > 1:
+            policies = tp.gather(model.w4_dispatch.describe())
+            if any(item != policies[0] for item in policies[1:]):
+                raise ValueError("各 rank 的 W4 调度策略或调优表不一致")
+        if a.native and a.w4_kernel != "torch":
             from .cuda_ext import load_extension
             load_extension()
         if a.cmd == "bench":

@@ -53,11 +53,14 @@ def compare(base, trial):
         return f"| {title} | {u:.3f} | {v:.3f} | {(v / u - 1) * 100:+.2f}% |"
 
     names = "、".join(x["name"] for x in base["hardware"])
+    policy = trial.get("w4_dispatch") or {}
     result = [
         "# 量化推理对照报告", "",
         f"两次记录分别采于 {base['timestamp_utc']} 和 {trial['timestamp_utc']}。",
         f"设备为 {names}。使用 PyTorch {trial['torch']}，CUDA {trial['cuda']}，TP={trial['tp']}。",
-        f"模型目录为 {base['origin_name']}。注意力后端为 {base['backend']}，原生 W4 解码为 {trial['native']}。",
+        f"模型目录为 {base['origin_name']}。注意力后端为 {base['backend']}。",
+        f"W4 调度策略为 {policy.get('mode', 'legacy' if trial['native'] else 'torch')}，"
+        f"调优表包含 {policy.get('entries', 0)} 种形状。",
         f"专家布局为 {base.get('expert_layout', 'dense')}，残差精度为 {base.get('residual_dtype', '未记录')}。",
         f"输入 {base['prompt_tokens']} 个 token，每次固定输出 {base['output_tokens']} 个 token，"
         f"预热 {base['warmup']} 次，正式测量 {base['repeats']} 次。",
@@ -116,6 +119,8 @@ def moe_results(folder, tp):
     if (tp["config"]["model_type"] != "qwen3_moe" or tp["tp"] != 2 or
             tp["expert_layout"] != "tp" or ep["expert_layout"] != "ep"):
         raise ValueError("缺少配对的稀疏模型 TP=2、EP=2 日志")
+    if tp.get("w4_dispatch") != ep.get("w4_dispatch"):
+        raise ValueError("TP 与 EP 对照必须使用相同的 W4 策略和调优表")
     for field in ("config", "prompt_sha256", "output_tokens", "repeats", "tp", "hardware",
                   "backend", "softcap", "prefill_chunk", "mode", "calibration", "native",
                   "weights_bytes", "origin_name", "origin_bytes", "torch", "cuda",

@@ -1,5 +1,6 @@
 """Compose 验收入口。只组织挂载路径、语料和实验目录，硬件及模型检查由原脚本执行。"""
 
+import argparse
 from datetime import datetime, timezone
 import json
 import os
@@ -52,9 +53,21 @@ def prepare(profile, model, text_file, run_id, *, artifacts=Path("/artifacts"),
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--w4-kernel", choices=("auto", "legacy", "gemv", "gemm", "torch"),
+                        default="auto", help="选择量化投影策略")
+    parser.add_argument("--w4-table", type=Path, help="容器内的调优表路径")
+    args = parser.parse_args()
+    if args.w4_table is not None:
+        if args.w4_kernel != "auto" or not args.w4_table.is_file():
+            parser.error("请为 auto 模式指定已有调优表")
+        args.w4_table = args.w4_table.resolve()
     os.chdir(ROOT)
     command = prepare(
         os.environ["QDECODE_PROFILE"], Path(os.environ["QDECODE_MODEL"]),
         os.getenv("QDECODE_CALIBRATION_FILE", ""), os.getenv("QDECODE_RUN_ID", ""),
     )
+    command.extend(["--w4-kernel", args.w4_kernel])
+    if args.w4_table is not None:
+        command.extend(["--w4-table", str(args.w4_table)])
     os.execv(sys.executable, command)

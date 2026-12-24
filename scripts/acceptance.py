@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+from qdecode.dispatch import MODES, W4Dispatch
 from qdecode.weights import Weights
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,7 +70,11 @@ def main():
     p.add_argument("--backend", choices=("auto", "sdpa", "torch", "flash2", "flash4"), default="auto")
     p.add_argument("--prompt", default="请用中文解释为什么张量并行需要集合通信，并给出一个例子。")
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--w4-kernel", choices=MODES, default="auto")
+    p.add_argument("--w4-table", type=Path, help="量化投影使用的本机离线调优表")
     a = p.parse_args()
+    if a.w4_table is not None and a.w4_kernel != "auto":
+        p.error("--w4-table 只能搭配 --w4-kernel auto")
     profile = json.loads((ROOT / "configs" / (a.profile + ".json")).read_text(encoding="utf-8"))
     model, text, out = a.model.resolve(), a.text.resolve(), a.out.resolve()
     if not text.is_file():
@@ -81,7 +86,18 @@ def main():
     env.setdefault("TORCH_EXTENSIONS_DIR", str(ROOT / ".cache" / a.profile))
     env["PYTHONUTF8"] = "1"
     meta = preflight(profile, model)
+    native = ["--native", "--w4-kernel", a.w4_kernel]
+    if a.w4_table is not None:
+        # 在长时间量化之前核对调优表，保留一份副本供多进程和后续复查使用。
+        table = a.w4_table.resolve()
+        policy = W4Dispatch.from_file(table, torch.device("cuda", 0))
+        native.extend(["--w4-table", out / "w4_table.json"])
+    else:
+        policy = W4Dispatch(a.w4_kernel)
+    meta["w4_dispatch"] = policy.describe()
     out.mkdir(parents=True, exist_ok=False)
+    if a.w4_table is not None:
+        shutil.copyfile(table, out / "w4_table.json")
     (out / "environment.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def step(name, *args):
@@ -109,12 +125,12 @@ def main():
         common.append("--chat")
     # 对稀疏模型使用同一份存档分两种布局对照。每一组都从新进程开始。
     for layout in (("tp", "ep") if moe else ("tp",)):
-        for label, path, extra in (("float", model, []), ("quant", packed, ["--native"])):
+        for label, path, extra in (("float", model, []), ("quant", packed, native)):
             stem = label if layout == "tp" else label + "_ep"
             step(stem, *launch, "-m", "qdecode", "bench", "--model", path, *common, *extra,
                  "--expert-layout", layout, "--warmup", profile["warmup"],
                  "--repeats", profile["repeats"], "--out", out / (stem + ".json"))
-    step("chinese", *launch, "-m", "qdecode", "generate", "--model", packed, *common, "--native")
+    step("chinese", *launch, "-m", "qdecode", "generate", "--model", packed, *common, *native)
     step("summary", "-m", "scripts.report", out)
     print(f"报告位于 {out / 'report.md'}。请核对 chinese.log 的回答质量。")
 

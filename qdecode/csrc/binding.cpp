@@ -1,4 +1,5 @@
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/ops/empty.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -11,11 +12,17 @@ void launch_qdecode_gemv(
     const void* x, const int32_t* packed, const void* scales, const uint8_t* zeros,
     void* output, int64_t m, int64_t n, int64_t k, int64_t group_size,
     bool bf16, cudaStream_t stream);
+void launch_qdecode_gemm(
+    const void* x, const int32_t* packed, const void* scales, const uint8_t* zeros,
+    void* output, int64_t m, int64_t n, int64_t k, int64_t group_size,
+    bool bf16, cudaStream_t stream);
 
 namespace {
-at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
-                     const at::Tensor& scales, const at::Tensor& zeros,
-                     int64_t group_size) {
+// 两个算子共用同一套存档布局、参数校验和流管理，禁止在设备端猜测分组数。
+template <bool UseGemm>
+at::Tensor w4_cuda(const at::Tensor& x, const at::Tensor& packed,
+                   const at::Tensor& scales, const at::Tensor& zeros,
+                   int64_t group_size) {
   TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
   for (auto* tensor : {&x, &packed, &scales, &zeros}) {
     TORCH_CHECK(tensor->device() == x.device(), "all inputs must share a CUDA device");
@@ -38,10 +45,15 @@ at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
 
   // TP 每个 rank 可以绑定不同设备，不能假设进程的默认设备就是 x 所在设备。
   const c10::cuda::CUDAGuard guard(x.device());
+  if constexpr (UseGemm) {
+    TORCH_CHECK(at::cuda::getDeviceProperties(x.get_device())->major >= 8,
+                "W4A16 Tensor Core GEMM requires SM80 or newer");
+  }
   auto output = at::empty({m, n}, x.options());
   if (output.numel() == 0) return output;
   const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
-  launch_qdecode_gemv(
+  constexpr auto launch = UseGemm ? launch_qdecode_gemm : launch_qdecode_gemv;
+  launch(
       x.data_ptr(), packed.data_ptr<int32_t>(), scales.data_ptr(),
       zeros.data_ptr<uint8_t>(), output.data_ptr(), m, n, k, group_size,
       bf16, stream.stream());
@@ -53,7 +65,9 @@ at::Tensor gemv_cuda(const at::Tensor& x, const at::Tensor& packed,
 
 TORCH_LIBRARY(qdecode_native, m) {
   m.def("gemv(Tensor x, Tensor packed, Tensor scales, Tensor zeros, int group_size) -> Tensor");
+  m.def("gemm(Tensor x, Tensor packed, Tensor scales, Tensor zeros, int group_size) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(qdecode_native, CUDA, m) {
-  m.impl("gemv", TORCH_FN(gemv_cuda));
+  m.impl("gemv", TORCH_FN(w4_cuda<false>));
+  m.impl("gemm", TORCH_FN(w4_cuda<true>));
 }

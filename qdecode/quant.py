@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .dispatch import DEFAULT_DISPATCH, W4Dispatch, sm_major
+
 
 def _blocks(n: int, k: int) -> Iterator[slice]:
     # 限制单次展开的权重元素数。比如 K=8192 时，每块最多 128 行。
@@ -174,6 +176,8 @@ class W4Linear(_QuantLinear):
             raise ValueError("W4 存储设备或缩放类型不一致")
         self.group_size = group_size
         self.use_cuda_kernel = use_cuda_kernel
+        # 表由模型加载器共享，不写入权重存档。单独构造的算子沿用自动选择。
+        self.dispatch: W4Dispatch = DEFAULT_DISPATCH
         self.register_buffer("packed", packed.detach().contiguous())
         self.register_buffer("scales", scales.detach().contiguous())
         self.register_buffer("zeros", zeros.detach().contiguous())
@@ -197,16 +201,24 @@ class W4Linear(_QuantLinear):
 
     def forward(self, x: Tensor) -> Tensor:
         flat = self._prepare(x)
+        op = "torch"
         if (
             self.use_cuda_kernel
             and flat.is_cuda
             and flat.dtype == self.scales.dtype
             and flat.dtype in (torch.float16, torch.bfloat16)
-            and 0 < flat.shape[0] <= 8
+            and flat.shape[0] > 0
         ):
-            from .cuda_ext import gemv
+            # 对 MoE 而言 M 是当前专家收到的行数，不能拿整批 token 数代替。
+            op = self.dispatch.select(
+                flat.shape[0], self.out_features, self.in_features, self.group_size, flat.dtype,
+                sm_major=sm_major(flat.device),
+            )
+        if op != "torch":
+            from .cuda_ext import gemm, gemv
 
-            y = gemv(flat.contiguous(), self.packed, self.scales, self.zeros, self.group_size)
+            kernel = gemv if op == "gemv" else gemm
+            y = kernel(flat.contiguous(), self.packed, self.scales, self.zeros, self.group_size)
         else:
             y = flat.new_empty((len(flat), self.out_features))
             for rows in _blocks(self.out_features, self.in_features):

@@ -26,7 +26,7 @@ def load_extension() -> None:
         # CUDA 编译单元仅引用 CUDA 头文件，避免 nvcc 解析 PyTorch 的绑定代码。
         load(
             name="qdecode_w4a16",
-            sources=[str(src / "binding.cpp"), str(src / "gemv.cu")],
+            sources=[str(src / file) for file in ("binding.cpp", "gemv.cu", "gemm.cu")],
             extra_cflags=["/O2", "/utf-8"] if os.name == "nt" else ["-O3"],
             extra_cuda_cflags=["-O3", "-lineinfo"],
             with_cuda=True,
@@ -34,6 +34,16 @@ def load_extension() -> None:
             verbose=os.environ.get("QDECODE_BUILD_VERBOSE") == "1",
         )
         _loaded = True
+
+
+def _prepare_native(op: str, x: torch.Tensor, scales: torch.Tensor, group_size: int) -> None:
+    if not x.is_cuda:
+        raise ValueError(f"{op} 需要 CUDA 输入，请在 CPU 上使用参考实现")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
+        raise ValueError("group_size 必须为正整数")
+    if torch.is_grad_enabled() and (x.requires_grad or scales.requires_grad):
+        raise RuntimeError(f"仅支持推理，请在 torch.inference_mode() 中调用 {op}")
+    load_extension()
 
 
 def gemv(
@@ -48,11 +58,21 @@ def gemv(
     packed 的 int32 字中最低四位对应最小的 K 索引；各输出通道独立分组。
     仅用于推理，不实现反向传播。输入设备的当前 CUDA 流决定执行顺序。
     """
-    if not x.is_cuda:
-        raise ValueError("gemv 需要 CUDA 输入，请在 CPU 上使用参考实现")
-    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
-        raise ValueError("group_size 必须为正整数")
-    if torch.is_grad_enabled() and (x.requires_grad or scales.requires_grad):
-        raise RuntimeError("仅支持推理，请在 torch.inference_mode() 中调用 gemv")
-    load_extension()
+    _prepare_native("gemv", x, scales, group_size)
     return torch.ops.qdecode_native.gemv(x, packed, scales, zeros, group_size)
+
+
+def gemm(
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """SM80 及以上的分块 W4A16 Tensor Core 矩阵乘法。
+
+    沿用 gemv 的布局和当前 CUDA 流。每块权重先舍入为与激活相同的 FP16 或
+    BF16，再经 WMMA 做 FP32 累加。调用方在捕获 CUDA Graph 之前应完成预热。
+    """
+    _prepare_native("gemm", x, scales, group_size)
+    return torch.ops.qdecode_native.gemm(x, packed, scales, zeros, group_size)
